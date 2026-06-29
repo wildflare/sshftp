@@ -35,6 +35,7 @@ typedef struct {
     char     pass[64];
     char     keyfile[512];
     char     passphrase[64];
+    int      keepalive;  // keepalive 間隔（秒）、0=無効
 } Connection;
 
 typedef struct {
@@ -55,6 +56,7 @@ typedef struct {
 } FilerPane;
 
 typedef struct { LIBSSH2_CHANNEL *ch; char host[256]; } RecvArgs;
+typedef struct { LIBSSH2_CHANNEL *ch; LIBSSH2_SESSION *session; int keepalive; } ResizeArgs;
 
 // ===== グローバル =============================================
 static Connection g_conns[MAX_CONNECTIONS];
@@ -166,7 +168,7 @@ static void load_connections(void) {
         size_t bl = end - p + 1;
         char *blk = malloc(bl + 1); memcpy(blk, p, bl); blk[bl] = '\0';
         Connection *c = &g_conns[g_conn_count];
-        memset(c, 0, sizeof(*c)); c->port = 22;
+        memset(c, 0, sizeof(*c)); c->port = 22; c->keepalive = 60;
         char tmp[16];
         jval(blk, "name",       c->name,       sizeof(c->name));
         jval(blk, "host",       c->host,       sizeof(c->host));
@@ -175,7 +177,8 @@ static void load_connections(void) {
         jval(blk, "pass",       c->pass,       sizeof(c->pass));
         jval(blk, "keyfile",    c->keyfile,    sizeof(c->keyfile));
         jval(blk, "passphrase", c->passphrase, sizeof(c->passphrase));
-        if (jval(blk, "auth_type", tmp, sizeof(tmp))) c->auth_type = atoi(tmp);
+        if (jval(blk, "auth_type",  tmp, sizeof(tmp))) c->auth_type = atoi(tmp);
+        if (jval(blk, "keepalive",  tmp, sizeof(tmp))) c->keepalive = atoi(tmp);
         free(blk);
         if (c->host[0] && c->user[0]) g_conn_count++;
         p = end + 1;
@@ -191,9 +194,9 @@ static void save_connections(void) {
         fprintf(f,
             "  {\"name\":\"%s\",\"host\":\"%s\",\"port\":%d,\"user\":\"%s\","
             "\"auth_type\":%d,\"pass\":\"%s\",\"keyfile\":\"%s\","
-            "\"passphrase\":\"%s\"}%s\n",
+            "\"passphrase\":\"%s\",\"keepalive\":%d}%s\n",
             c->name, c->host, c->port, c->user, (int)c->auth_type,
-            c->pass, c->keyfile, c->passphrase,
+            c->pass, c->keyfile, c->passphrase, c->keepalive,
             i < g_conn_count - 1 ? "," : "");
     }
     fprintf(f, "]\n"); fclose(f);
@@ -434,12 +437,21 @@ static void edit_connection(Connection *c, int is_new) {
         readline_field(prompt, c->passphrase, sizeof(c->passphrase), 1);
         c->pass[0] = '\0';
     }
+    wprint("\r\n");
+    char ka_tmp[16] = {0};
+    if (c->keepalive > 0)
+        snprintf(prompt, sizeof(prompt), " %-16s [%d sec] : ", "Keepalive", c->keepalive);
+    else
+        snprintf(prompt, sizeof(prompt), " %-16s [off] : ", "Keepalive");
+    wprint(C_DIM " (0=off, seconds between keepalive packets)\r\n" RESET);
+    readline_field(prompt, ka_tmp, sizeof(ka_tmp), 0);
+    if (ka_tmp[0]) c->keepalive = atoi(ka_tmp);
 }
 
 static void mgr_add(void) {
     if (g_conn_count >= MAX_CONNECTIONS) return;
     Connection *c = &g_conns[g_conn_count];
-    memset(c, 0, sizeof(*c)); c->port = 22;
+    memset(c, 0, sizeof(*c)); c->port = 22; c->keepalive = 60;
     edit_connection(c, 1);
     if (c->host[0] && c->user[0]) {
         g_conn_count++; save_connections();
@@ -1299,16 +1311,28 @@ DWORD WINAPI recv_thread(LPVOID arg) {
     return 0;
 }
 
-// リサイズポーリングスレッド（200ms）
+// リサイズポーリング + keepalive スレッド（200ms）
 DWORD WINAPI resize_thread(LPVOID arg) {
-    LIBSSH2_CHANNEL *ch = arg;
+    ResizeArgs *ra = arg;
+    LIBSSH2_CHANNEL *ch      = ra->ch;
+    LIBSSH2_SESSION *session = ra->session;
+    int keepalive            = ra->keepalive;
+    free(ra);
     int pc = 0, pr = 0;
     get_console_size(&pc, &pr);
+    if (keepalive > 0)
+        libssh2_keepalive_config(session, 0, (unsigned)keepalive);
     while (g_running) {
         Sleep(200);
         if (g_filer_active) continue;
         int c, r; get_console_size(&c, &r);
         if (c != pc || r != pr) { pc = c; pr = r; send_pty_size(ch, c, r); }
+        if (keepalive > 0) {
+            int next_sec = 0;
+            EnterCriticalSection(&g_ssh_cs);
+            libssh2_keepalive_send(session, &next_sec);
+            LeaveCriticalSection(&g_ssh_cs);
+        }
     }
     return 0;
 }
@@ -1424,9 +1448,11 @@ static int do_ssh(Connection *c) {
     HANDLE threads[3];
     RecvArgs *ra = malloc(sizeof(RecvArgs));
     ra->ch = channel; safe_copy(ra->host, sizeof(ra->host), c->host);
+    ResizeArgs *rza = malloc(sizeof(ResizeArgs));
+    rza->ch = channel; rza->session = session; rza->keepalive = c->keepalive;
     threads[0] = CreateThread(NULL, 0, recv_thread,   ra,      0, NULL);
     threads[1] = CreateThread(NULL, 0, send_thread,   channel, 0, NULL);
-    threads[2] = CreateThread(NULL, 0, resize_thread, channel, 0, NULL);
+    threads[2] = CreateThread(NULL, 0, resize_thread, rza,     0, NULL);
 
     while (1) {
         HANDLE handles[3] = {threads[0], threads[1], g_filer_event};
