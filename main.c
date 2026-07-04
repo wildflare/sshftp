@@ -209,6 +209,7 @@ static void save_connections(void) {
 #define C_TITLE ESC "[1;36m"
 #define C_SEL   ESC "[1;7m"
 #define C_DIM   ESC "[2m"
+#define C_HELP  ESC "[1;37m"  // キーガイド用（明るい白）
 #define C_ERR   ESC "[1;31m"
 #define C_OK    ESC "[1;32m"
 #define C_YEL   ESC "[1;33m"
@@ -315,12 +316,12 @@ static void wprint_w(const char *s, int width) {
 // ===== キー入力 ===============================================
 #define KEY_UP       1001
 #define KEY_DOWN     1002
+#define KEY_LEFT     1003
+#define KEY_RIGHT    1004
 #define KEY_ENTER    13
 #define KEY_ESC      27
 #define KEY_TAB      9
-#define KEY_F5       1005
-#define KEY_F6       1006
-#define KEY_F8       1008
+#define KEY_DEL      1008  // Delete キー（削除）
 #define KEY_RESIZE   1009
 #define KEY_SHIFT_UP   1010
 #define KEY_SHIFT_DOWN 1011
@@ -342,13 +343,12 @@ static int read_key(void) {
                 return (ke->dwControlKeyState & SHIFT_PRESSED) ? KEY_SHIFT_UP : KEY_UP;
             case VK_DOWN:
                 return (ke->dwControlKeyState & SHIFT_PRESSED) ? KEY_SHIFT_DOWN : KEY_DOWN;
+            case VK_LEFT:   return KEY_LEFT;
+            case VK_RIGHT:  return KEY_RIGHT;
             case VK_ESCAPE: return KEY_ESC;
             case VK_RETURN: return KEY_ENTER;
             case VK_TAB:    return KEY_TAB;
-            case VK_F5:     return KEY_F5;
-            case VK_F6:     return KEY_F6;
-            case VK_F8:     return KEY_F8;
-            case VK_DELETE: return KEY_F8;
+            case VK_DELETE: return KEY_DEL;
             default:
                 if (ke->uChar.AsciiChar) return (unsigned char)ke->uChar.AsciiChar;
         }
@@ -373,7 +373,7 @@ static void readline_field(const char *prompt, char *dst, size_t dstsz, int secr
 static void draw_manager(int sel) {
     int cols; get_console_size(&cols, NULL);
     wprint(CLEAR C_TITLE " SSH Connection Manager\r\n" RESET);
-    wprint(C_DIM " Up/Down:Select  Shift+Up/Down:Reorder  Enter:Connect"
+    wprint(C_HELP " Up/Down:Select  Shift+Up/Down:Reorder  Enter:Connect"
                  "  N:New  E:Edit  D:Delete  Q:Quit\r\n");
     draw_hline(cols); wprint(RESET);
     if (g_conn_count == 0) {
@@ -512,6 +512,23 @@ static void fmt_size(uint64_t sz, char *out, size_t n) {
     else if (sz >= (uint64_t)1 << 20) snprintf(out, n, "%.1fM", sz / (double)(1<<20));
     else if (sz >= (uint64_t)1 << 10) snprintf(out, n, "%.1fK", sz / (double)(1<<10));
     else                              snprintf(out, n, "%llu",   (unsigned long long)sz);
+}
+
+// ローカルペインの初期ディレクトリを決定
+// カレントディレクトリが Windows ディレクトリ配下（System32 等）の場合は
+// %USERPROFILE% にフォールバック（ショートカット・管理者 PowerShell 対策）
+static void init_local_path(char *out, size_t size) {
+    char cwd[MAX_PATH] = "", windir[MAX_PATH] = "";
+    DWORD n = GetCurrentDirectoryA(sizeof(cwd), cwd);
+    UINT w = GetWindowsDirectoryA(windir, sizeof(windir));
+    int bad = (n == 0 || n >= sizeof(cwd));
+    if (!bad && w > 0 && _strnicmp(cwd, windir, w) == 0)
+        bad = 1;  // C:\Windows 配下（System32 含む）
+    if (bad) {
+        n = GetEnvironmentVariableA("USERPROFILE", cwd, sizeof(cwd));
+        if (n == 0 || n >= sizeof(cwd)) safe_copy(cwd, sizeof(cwd), "C:\\");
+    }
+    safe_copy(out, size, cwd);
 }
 
 static int entry_cmp(const void *a, const void *b) {
@@ -880,7 +897,7 @@ static void draw_filer(FilerPane panes[2], int active, int cols, int rows) {
     for (int r = 1; r <= rows - 2; r++) { move_xy(r, w+1); wprint(C_DIM "|" RESET); }
     move_xy(rows-1, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
     move_xy(rows, 1); clr_line();
-    wprintf2(C_DIM " Space:Mark  Ctrl+A:全選択  Tab:Switch  Enter:Open  F5:Copy  F6:Move  F8:Delete  F12/Q/Esc:Close" RESET);
+    wprintf2(C_HELP " c:Copy | m:Move | d:Del | Spc:Mark | ^A:All | Tab:Pane | /:Root | ~:Home | q:Close" RESET);
     wprint(ESC "[?25h");
 }
 
@@ -986,6 +1003,20 @@ static int pane_marked_count(FilerPane *p) {
     return n;
 }
 
+// 移動先ペインに同名のファイル/ディレクトリが存在するか
+static int dst_exists(FilerPane *op, const char *name, LIBSSH2_SFTP *sftp) {
+    char dst[1200];
+    if (!op->is_remote) {
+        snprintf(dst, sizeof(dst), "%s\\%s", op->path, name);
+        return GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES;
+    }
+    snprintf(dst, sizeof(dst), "%s/%s", op->path, name);
+    LIBSSH2_SFTP_ATTRIBUTES attrs;
+    int rc;
+    while ((rc = libssh2_sftp_stat(sftp, dst, &attrs)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+    return rc == 0;
+}
+
 // ===== LS_COLORS からフォルダ色を取得 ========================
 static void detect_dir_color(LIBSSH2_SESSION *session) {
     LIBSSH2_CHANNEL *ch;
@@ -1033,7 +1064,7 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
     }
 
     FilerPane panes[2]; memset(panes, 0, sizeof(panes));
-    panes[0].is_remote = 0; GetCurrentDirectoryA(sizeof(panes[0].path), panes[0].path);
+    panes[0].is_remote = 0; init_local_path(panes[0].path, sizeof(panes[0].path));
     panes[1].is_remote = 1; snprintf(panes[1].path, sizeof(panes[1].path), "/home/%s", c->user);
     list_local(&panes[0]);
     if (list_remote(&panes[1], session, sftp) < 0) {
@@ -1063,24 +1094,40 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
             get_console_size(&cols, &rows); visible = rows - 3; break;
 
         case KEY_TAB: active = 1 - active; break;
+        case KEY_LEFT:  if (active != 0) active = 0; else need_redraw = 0; break;
+        case KEY_RIGHT: if (active != 1) active = 1; else need_redraw = 0; break;
 
+        case 'k': case 'K':
         case KEY_UP: {
             if (ap->selected > 0) {
                 int old = ap->selected--;
                 if (ap->selected < ap->scroll) ap->scroll--;
                 else { update_selection(panes, active, old, cols, rows); need_redraw = 0; }
+            } else if (ap->count > 1) {  // 先頭 → 末尾へラップ
+                int old = ap->selected;
+                ap->selected = ap->count - 1;
+                int ns = ap->count > visible ? ap->count - visible : 0;
+                if (ns == ap->scroll) { update_selection(panes, active, old, cols, rows); need_redraw = 0; }
+                else ap->scroll = ns;
             } else need_redraw = 0;
             break;
         }
+        case 'j': case 'J':
         case KEY_DOWN: {
             if (ap->selected < ap->count - 1) {
                 int old = ap->selected++;
                 if (ap->selected >= ap->scroll + visible) ap->scroll++;
                 else { update_selection(panes, active, old, cols, rows); need_redraw = 0; }
+            } else if (ap->count > 1) {  // 末尾 → 先頭へラップ
+                int old = ap->selected;
+                ap->selected = 0;
+                if (ap->scroll == 0) { update_selection(panes, active, old, cols, rows); need_redraw = 0; }
+                else ap->scroll = 0;
             } else need_redraw = 0;
             break;
         }
 
+        case 'l': case 'L':
         case KEY_ENTER: {
             if (ap->count == 0) break;
             FilerEntry *e = &ap->entries[ap->selected];
@@ -1092,8 +1139,45 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
             break;
         }
 
-        case KEY_F5:
-        case KEY_F6: {
+        case 'h': case 'H': case 8: {  // fd 互換: h / Backspace で親ディレクトリへ
+            pane_up(ap);
+            ap->selected = ap->scroll = 0;
+            pane_reload(ap, session, sftp);
+            break;
+        }
+
+        case '/': {  // fd 互換: ルートへ（ローカルはドライブ一覧）
+            if (ap->is_remote) safe_copy(ap->path, sizeof(ap->path), "/");
+            else               ap->path[0] = '\0';
+            ap->selected = ap->scroll = 0;
+            pane_reload(ap, session, sftp);
+            break;
+        }
+
+        case '~': {  // fd 互換: ホームディレクトリへ
+            if (ap->is_remote) {
+                snprintf(ap->path, sizeof(ap->path), "/home/%s", c->user);
+                ap->selected = ap->scroll = 0;
+                pane_reload(ap, session, sftp);
+                if (ap->count == 0) {  // /home/<user> がない → ルートへ
+                    safe_copy(ap->path, sizeof(ap->path), "/");
+                    pane_reload(ap, session, sftp);
+                }
+            } else {
+                DWORD n = GetEnvironmentVariableA("USERPROFILE", ap->path, sizeof(ap->path));
+                if (n == 0 || n >= sizeof(ap->path))
+                    safe_copy(ap->path, sizeof(ap->path), "C:\\");
+                ap->selected = ap->scroll = 0;
+                pane_reload(ap, session, sftp);
+            }
+            break;
+        }
+
+        case 'c': case 'C':    // c=Copy
+        case 'm': case 'M': {  // m=Move
+            // 大文字を正規化（以降は key=='c'/'m' で Copy/Move を判別）
+            if (key == 'C') key = 'c';
+            if (key == 'M') key = 'm';
             if (ap->count == 0) break;
             int mc = pane_marked_count(ap);
             int err = 0;
@@ -1103,6 +1187,41 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
                 if (mc ? ap->marked[idx] : idx == ap->selected)
                     if (strcmp(ap->entries[idx].name, "..") != 0) total_files++;
             int cur_file = 0;
+            // 上書きされる既存ファイル数と代表名を調べる
+            int overwrite = 0;
+            const char *first_name = NULL;
+            for (int idx = 0; idx < ap->count; idx++) {
+                if (mc ? !ap->marked[idx] : idx != ap->selected) continue;
+                FilerEntry *e = &ap->entries[idx];
+                if (strcmp(e->name, "..") == 0) continue;
+                if (!first_name) first_name = e->name;
+                if (dst_exists(op, e->name, sftp)) overwrite++;
+            }
+            if (total_files == 0) break;
+            // 確認: Move は常に、Copy は上書きが発生するときだけ
+            if (key == 'm' || overwrite > 0) {
+                char cmsg[600];
+                if (key == 'm') {
+                    if (total_files > 1)
+                        snprintf(cmsg, sizeof(cmsg),
+                                 " Move %d files%s  (Y to confirm)", total_files,
+                                 overwrite > 0 ? ", overwrite exists" : "");
+                    else
+                        snprintf(cmsg, sizeof(cmsg),
+                                 " Move: %.200s%s  (Y to confirm)", first_name,
+                                 overwrite > 0 ? " (overwrite)" : "");
+                } else {
+                    if (total_files > 1)
+                        snprintf(cmsg, sizeof(cmsg),
+                                 " Copy: overwrite %d existing  (Y to confirm)", overwrite);
+                    else
+                        snprintf(cmsg, sizeof(cmsg),
+                                 " Overwrite: %.200s  (Y to confirm)", first_name);
+                }
+                filer_status(rows, C_ERR, cmsg);
+                int confirm = read_key();
+                if (confirm != 'y' && confirm != 'Y') break;
+            }
             for (int idx = 0; idx < ap->count; idx++) {
                 if (mc ? !ap->marked[idx] : idx != ap->selected) continue;
                 FilerEntry *e = &ap->entries[idx];
@@ -1111,11 +1230,11 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
                 char smsg[320];
                 if (total_files > 1)
                     snprintf(smsg, sizeof(smsg), "%s [%d/%d] %s",
-                             key==KEY_F5 ? "Copy" : "Move",
+                             key=='c' ? "Copy" : "Move",
                              cur_file, total_files, e->name);
                 else
                     snprintf(smsg, sizeof(smsg), "%s: %s",
-                             key==KEY_F5 ? "Copy" : "Move", e->name);
+                             key=='c' ? "Copy" : "Move", e->name);
                 if (cur_file == 1) progress_start(rows, smsg);
                 else               progress_set_label(smsg);
                 int ok = -1;
@@ -1125,34 +1244,34 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
                     snprintf(dst, sizeof(dst), "%s/%s",  op->path, e->name);
                     ok = e->is_dir ? upload_dir(src,dst,session,sftp)
                                    : upload_file(src,dst,session,sftp);
-                    if (ok==0 && key==KEY_F6)
+                    if (ok==0 && key=='m')
                         e->is_dir ? (void)delete_local_recursive(src) : (void)DeleteFileA(src);
                 } else if (ap->is_remote && !op->is_remote) {
                     snprintf(src, sizeof(src), "%s/%s",  ap->path, e->name);
                     snprintf(dst, sizeof(dst), "%s\\%s", op->path, e->name);
                     ok = e->is_dir ? download_dir(src,dst,session,sftp)
                                    : download_file(src,dst,session,sftp);
-                    if (ok==0 && key==KEY_F6) {
+                    if (ok==0 && key=='m') {
                         if (e->is_dir) delete_remote_recursive(src,session,sftp);
                         else { int rc; while ((rc=libssh2_sftp_unlink(sftp,src))==LIBSSH2_ERROR_EAGAIN) Sleep(10); }
                     }
                 } else if (ap->is_remote && op->is_remote) {
                     snprintf(src, sizeof(src), "%s/%s", ap->path, e->name);
                     snprintf(dst, sizeof(dst), "%s/%s", op->path, e->name);
-                    if (key==KEY_F6 && !e->is_dir) {
+                    if (key=='m' && !e->is_dir) {
                         int rc;
                         while ((rc=libssh2_sftp_rename(sftp,src,dst))==LIBSSH2_ERROR_EAGAIN) Sleep(10);
                         ok = rc==0 ? 0 : -1;
                     } else {
                         ok = copy_remote_dir(src,dst,session,sftp);
-                        if (ok==0 && key==KEY_F6) delete_remote_recursive(src,session,sftp);
+                        if (ok==0 && key=='m') delete_remote_recursive(src,session,sftp);
                     }
                 } else {
                     snprintf(src, sizeof(src), "%s\\%s", ap->path, e->name);
                     snprintf(dst, sizeof(dst), "%s\\%s", op->path, e->name);
                     ok = e->is_dir ? copy_local_dir(src,dst)
                                    : (CopyFileA(src,dst,FALSE) ? 0 : -1);
-                    if (ok==0 && key==KEY_F6)
+                    if (ok==0 && key=='m')
                         e->is_dir ? (void)delete_local_recursive(src) : (void)DeleteFileA(src);
                 }
                 if (ok != 0) err = 1;
@@ -1160,13 +1279,14 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
             progress_stop();
             memset(ap->marked, 0, sizeof(ap->marked));
             pane_reload(op, session, sftp);
-            if (key == KEY_F6) pane_reload(ap, session, sftp);
+            if (key == 'm') pane_reload(ap, session, sftp);
             filer_status(rows, err ? C_ERR : C_OK, err ? " Error" : " Done");
             Sleep(700);
             break;
         }
 
-        case KEY_F8: {
+        case 'd': case 'D':
+        case KEY_DEL: {
             if (ap->count == 0) break;
             int mc = pane_marked_count(ap);
             char cmsg[600];
