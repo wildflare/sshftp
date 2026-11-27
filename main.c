@@ -366,7 +366,9 @@ static void readline_field(const char *prompt, char *dst, size_t dstsz, int secr
     while (n > 0 && (tmp[n-1] == '\r' || tmp[n-1] == '\n')) n--;
     tmp[n] = '\0';
     if (secret) wprint("\r\n");
-    if (tmp[0]) safe_copy(dst, dstsz, tmp);
+    // 秘密項目は "-" 単独で空にする（Enter のみは現在値維持）
+    if (secret && strcmp(tmp, "-") == 0) dst[0] = '\0';
+    else if (tmp[0]) safe_copy(dst, dstsz, tmp);
 }
 
 // ===== 接続先マネージャー =====================================
@@ -424,9 +426,10 @@ static void edit_connection(Connection *c, int is_new) {
         if (ch[0] == 'k' || ch[0] == 'K') { c->auth_type = AUTH_PUBKEY;   break; }
     }
     wprint("\r\n");
+    wprint(C_DIM " ('-' = clear. Empty password = ask at login)\r\n" RESET);
     if (c->auth_type == AUTH_PASSWORD) {
         snprintf(prompt, sizeof(prompt), " %-16s [%s] : ",
-                 "Password", c->pass[0] ? "********" : "");
+                 "Password", c->pass[0] ? "********" : "(none)");
         readline_field(prompt, c->pass, sizeof(c->pass), 1);
         c->keyfile[0] = c->passphrase[0] = '\0';
     } else {
@@ -1529,12 +1532,24 @@ static int do_ssh(Connection *c) {
            == LIBSSH2_ERROR_EAGAIN) Sleep(10);
     if (rc) { wprint(C_ERR " Handshake failed.\r\n" RESET); Sleep(1500); goto fail_session; }
 
-    if (c->auth_type == AUTH_PUBKEY) {
+    // まず "none" 認証を試す（パスワード不要なサーバーならここで認証完了）
+    char *methods;
+    while (!(methods = libssh2_userauth_list(session, c->user, (unsigned int)strlen(c->user)))
+           && libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+
+    if (libssh2_userauth_authenticated(session)) {
+        rc = 0;
+    } else if (c->auth_type == AUTH_PUBKEY) {
         while ((rc = libssh2_userauth_publickey_fromfile(
                     session, c->user, NULL, c->keyfile,
                     c->passphrase[0] ? c->passphrase : NULL))
                == LIBSSH2_ERROR_EAGAIN) Sleep(10);
     } else {
+        if (!c->pass[0]) {  // 未保存ならその場で入力（空 Enter で空パスワード）
+            char prompt[320];
+            snprintf(prompt, sizeof(prompt), " %s@%s's password: ", c->user, c->host);
+            readline_field(prompt, c->pass, sizeof(c->pass), 1);
+        }
         while ((rc = libssh2_userauth_password(session, c->user, c->pass))
                == LIBSSH2_ERROR_EAGAIN) Sleep(10);
     }
@@ -1620,7 +1635,7 @@ fail_session:
 static void usage(const char *prog) {
     fprintf(stderr, "Usage:\n");
     fprintf(stderr, "  %s [--filer-key=KEY]                              # manager\n", prog);
-    fprintf(stderr, "  %s [--filer-key=KEY] <host> <port> <user> <pass>\n", prog);
+    fprintf(stderr, "  %s [--filer-key=KEY] <host> <port> <user> [pass]\n", prog);
     fprintf(stderr, "  %s [--filer-key=KEY] <host> <port> <user> pubkey <keyfile> [pass]\n", prog);
     fprintf(stderr, "  KEY: f9, f10, f11, f12 (default), ctrl-g, ...\n");
 }
@@ -1645,14 +1660,14 @@ int main(int argc, char *argv[]) {
         Connection *c = run_manager();
         if (c) { Connection copy = *c; do_ssh(&copy); }
 
-    } else if (argc == 5) {
+    } else if (argc == 4 || (argc == 5 && strcmp(argv[4], "pubkey") != 0)) {
         Connection c = {0};
         safe_copy(c.name, sizeof(c.name), "direct");
         safe_copy(c.host, sizeof(c.host), argv[1]);
         c.port = atoi(argv[2]);
         safe_copy(c.user, sizeof(c.user), argv[3]);
         c.auth_type = AUTH_PASSWORD;
-        safe_copy(c.pass, sizeof(c.pass), argv[4]);
+        if (argc == 5) safe_copy(c.pass, sizeof(c.pass), argv[4]);  // 省略時はログイン時に入力
         do_ssh(&c);
 
     } else if (argc >= 6 && strcmp(argv[4], "pubkey") == 0) {
