@@ -1545,13 +1545,16 @@ static int do_ssh(Connection *c) {
                     c->passphrase[0] ? c->passphrase : NULL))
                == LIBSSH2_ERROR_EAGAIN) Sleep(10);
     } else {
-        if (!c->pass[0]) {  // 未保存ならその場で入力（空 Enter で空パスワード）
+        // 未保存ならまず空パスワードを試し、失敗したときだけその場で入力
+        while ((rc = libssh2_userauth_password(session, c->user, c->pass))
+               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+        if (rc && !c->pass[0]) {
             char prompt[320];
             snprintf(prompt, sizeof(prompt), " %s@%s's password: ", c->user, c->host);
             readline_field(prompt, c->pass, sizeof(c->pass), 1);
+            while ((rc = libssh2_userauth_password(session, c->user, c->pass))
+                   == LIBSSH2_ERROR_EAGAIN) Sleep(10);
         }
-        while ((rc = libssh2_userauth_password(session, c->user, c->pass))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
     }
     if (rc) { wprint(C_ERR " Authentication failed.\r\n" RESET); Sleep(1500); goto fail_session; }
 
