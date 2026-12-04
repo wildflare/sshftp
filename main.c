@@ -88,10 +88,50 @@ static char g_config_path[MAX_PATH + 32];
 // ===== 文字列ユーティリティ ===================================
 static void safe_copy(char *dst, size_t dstsz, const char *src) {
     size_t n = strlen(src);
-    if (n >= dstsz) n = dstsz - 1;
+    if (n >= dstsz) {
+        n = dstsz - 1;
+        // UTF-8 の多バイト文字の途中で切らない（継続バイトを後退）
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
+// UTF-16 → UTF-8 変換。*hi は前回読み取り末尾で分断された上位サロゲート（無ければ 0）。
+// 不正な（対にならない）サロゲートは U+FFFD にする。戻り値は出力バイト数。
+static int utf16_to_utf8(const wchar_t *w, int n, char *out, wchar_t *hi) {
+    int o = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned cp = w[i];
+        if (*hi) {
+            if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                cp = 0x10000 + (((unsigned)*hi - 0xD800) << 10) + (cp - 0xDC00);
+                *hi = 0;
+            } else {
+                *hi = 0;
+                out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD;
+            }
+        }
+        if (cp >= 0xD800 && cp <= 0xDBFF) { *hi = (wchar_t)cp; continue; }
+        if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
+        if (cp < 0x80) {
+            out[o++] = (char)cp;
+        } else if (cp < 0x800) {
+            out[o++] = (char)(0xC0 | (cp >> 6));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[o++] = (char)(0xE0 | (cp >> 12));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[o++] = (char)(0xF0 | (cp >> 18));
+            out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[o++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return o;
+}
+
 
 // ===== 設定ファイルパス =======================================
 static void init_config_path(void) {
@@ -287,6 +327,23 @@ static int utf8_display_width(unsigned cp) {
     return 1;
 }
 
+// UTF-8 文字列の表示幅（全角=2）
+static int utf8_str_width(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    int w = 0;
+    while (*p) {
+        unsigned cp; int bytes;
+        if      (*p < 0x80) { cp = *p;        bytes = 1; }
+        else if (*p < 0xE0) { cp = *p & 0x1F; bytes = 2; }
+        else if (*p < 0xF0) { cp = *p & 0x0F; bytes = 3; }
+        else                { cp = *p & 0x07; bytes = 4; }
+        int i;
+        for (i = 1; i < bytes && p[i]; i++) cp = (cp << 6) | (p[i] & 0x3F);
+        w += utf8_display_width(cp); p += i;
+    }
+    return w;
+}
+
 static void wprint_w(const char *s, int width) {
     const unsigned char *p = (const unsigned char *)s;
     char buf[2048]; int bi = 0, used = 0;
@@ -355,16 +412,34 @@ static int read_key(void) {
     }
 }
 
+// コンソールから 1 行読んで UTF-8 で返す（改行は除去）。
+// ReadFile は入力 CP=65001 で非 ASCII を NUL に化かすため ReadConsoleW を使う。
+// バッファに収まらない長い行は残りを読み捨てる（次の入力に漏れないように）。
+static void read_console_line(char *out, size_t outsz, int echo) {
+    DWORD mode = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+    if (!echo) mode &= ~ENABLE_ECHO_INPUT;
+    SetConsoleMode(g_hIn, mode);
+    wchar_t w[512]; DWORD wn = 0;
+    if (!ReadConsoleW(g_hIn, w, sizeof(w)/sizeof(w[0]) - 1, &wn, NULL)) wn = 0;
+    int has_nl = 0;
+    while (wn > 0 && (w[wn-1] == L'\r' || w[wn-1] == L'\n')) { wn--; has_nl = 1; }
+    if (!has_nl && wn > 0) {  // 行の残りを捨てる
+        wchar_t junk[256]; DWORD jn;
+        while (ReadConsoleW(g_hIn, junk, 256, &jn, NULL) && jn > 0 &&
+               junk[jn-1] != L'\n') ;
+    }
+    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
+    char tmp[sizeof(w)/sizeof(w[0]) * 3 + 4]; wchar_t hi = 0;
+    int n = utf16_to_utf8(w, (int)wn, tmp, &hi);
+    if (hi) { tmp[n++] = (char)0xEF; tmp[n++] = (char)0xBF; tmp[n++] = (char)0xBD; }
+    tmp[n] = '\0';
+    safe_copy(out, outsz, tmp);
+}
+
 static void readline_field(const char *prompt, char *dst, size_t dstsz, int secret) {
     wprint(prompt);
-    DWORD mode = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
-    if (secret) mode &= ~ENABLE_ECHO_INPUT;
-    SetConsoleMode(g_hIn, mode);
-    char tmp[512]; DWORD n;
-    ReadFile(g_hIn, tmp, (DWORD)(sizeof(tmp) - 1), &n, NULL);
-    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
-    while (n > 0 && (tmp[n-1] == '\r' || tmp[n-1] == '\n')) n--;
-    tmp[n] = '\0';
+    char tmp[1600];
+    read_console_line(tmp, sizeof(tmp), !secret);
     if (secret) wprint("\r\n");
     // 秘密項目は "-" 単独で空にする（Enter のみは現在値維持）
     if (secret && strcmp(tmp, "-") == 0) dst[0] = '\0';
@@ -386,7 +461,10 @@ static void draw_manager(int sel) {
             char addr[128];
             snprintf(addr, sizeof(addr), "%s@%s:%d", c->user, c->host, c->port);
             if (i == sel) wprint(C_SEL);
-            wprintf2("  %-20s  %-36s  ", c->name, addr);
+            // %-20s はバイト数で詰めるため、日本語名は表示幅で詰める（切り詰めはしない）
+            int nw = utf8_str_width(c->name);
+            wprint("  "); wprint_w(c->name, nw > 20 ? nw : 20);
+            wprintf2("  %-36s  ", addr);
             wprint(c->auth_type == AUTH_PUBKEY ? C_YEL "[key]" RESET
                                                : C_DIM "[pw] " RESET);
             if (i == sel) wprint(RESET);
@@ -404,7 +482,7 @@ static void edit_connection(Connection *c, int is_new) {
     wprint(C_DIM); draw_hline(cols);
     wprint(" (Press Enter to keep current value)\r\n\r\n" RESET);
     char prompt[640];
-    snprintf(prompt, sizeof(prompt), " %-16s [%.50s] : ", "Name", c->name);
+    snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "Name", c->name);
     readline_field(prompt, c->name, sizeof(c->name), 0);
     snprintf(prompt, sizeof(prompt), " %-16s [%.200s] : ", "Host/IP", c->host);
     readline_field(prompt, c->host, sizeof(c->host), 0);
@@ -412,16 +490,14 @@ static void edit_connection(Connection *c, int is_new) {
     snprintf(prompt, sizeof(prompt), " %-16s [%d] : ", "Port", c->port);
     readline_field(prompt, port_tmp, sizeof(port_tmp), 0);
     if (port_tmp[0]) c->port = atoi(port_tmp);
-    snprintf(prompt, sizeof(prompt), " %-16s [%.50s] : ", "User", c->user);
+    snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "User", c->user);
     readline_field(prompt, c->user, sizeof(c->user), 0);
     wprint("\r\n");
     while (1) {
         wprintf2(" Auth [%s] (P=Password / K=Pubkey) : ",
                  c->auth_type == AUTH_PUBKEY ? "Pubkey" : "Password");
-        SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
-        char ch[4]; DWORD n; ReadFile(g_hIn, ch, sizeof(ch), &n, NULL);
-        SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
-        if (!n || ch[0] == '\r' || ch[0] == '\n') break;
+        char ch[16]; read_console_line(ch, sizeof(ch), 1);
+        if (!ch[0]) break;
         if (ch[0] == 'p' || ch[0] == 'P') { c->auth_type = AUTH_PASSWORD; break; }
         if (ch[0] == 'k' || ch[0] == 'K') { c->auth_type = AUTH_PUBKEY;   break; }
     }
@@ -433,7 +509,7 @@ static void edit_connection(Connection *c, int is_new) {
         readline_field(prompt, c->pass, sizeof(c->pass), 1);
         c->keyfile[0] = c->passphrase[0] = '\0';
     } else {
-        snprintf(prompt, sizeof(prompt), " %-16s [%.50s] : ", "Private Key", c->keyfile);
+        snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "Private Key", c->keyfile);
         readline_field(prompt, c->keyfile, sizeof(c->keyfile), 0);
         snprintf(prompt, sizeof(prompt), " %-16s [%s] : ",
                  "Passphrase", c->passphrase[0] ? "********" : "(none)");
@@ -1462,12 +1538,17 @@ DWORD WINAPI resize_thread(LPVOID arg) {
 
 DWORD WINAPI send_thread(LPVOID arg) {
     LIBSSH2_CHANNEL *ch = arg;
-    char buf[256]; DWORD nread;
+    // ReadFile（ANSI 読み取り）は入力 CP=65001 のとき conhost が非 ASCII を NUL に
+    // 化かすため、ReadConsoleW で UTF-16 のまま受けて自前で UTF-8 化する。
+    wchar_t wbuf[256]; wchar_t hi_surr = 0;
+    char buf[256 * 3 + 4]; DWORD nread, wread;
     while (g_running) {
-        if (!ReadFile(g_hIn, buf, sizeof(buf), &nread, NULL) || nread == 0) {
+        if (!ReadConsoleW(g_hIn, wbuf, sizeof(wbuf)/sizeof(wbuf[0]), &wread, NULL) || wread == 0) {
             if (g_running) continue;
             break;
         }
+        nread = (DWORD)utf16_to_utf8(wbuf, (int)wread, buf, &hi_surr);
+        if (nread == 0) continue;  // 上位サロゲートのみ受信 → 次の読み取りを待つ
         // ファイラーホットキー（VT シーケンスで比較）
         if ((int)nread == g_filer_seq_len &&
             memcmp(buf, g_filer_seq, g_filer_seq_len) == 0) {
@@ -1613,7 +1694,7 @@ static int do_ssh(Connection *c) {
     }
 
     g_running = 0;
-    CancelIoEx(g_hIn, NULL);  // send_thread の ReadFile を解除
+    CancelIoEx(g_hIn, NULL);  // send_thread の ReadConsoleW を解除
     WaitForSingleObject(threads[0], 3000);
     WaitForSingleObject(threads[1], 3000);
     WaitForSingleObject(threads[2], 1000);
