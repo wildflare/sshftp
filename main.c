@@ -596,6 +596,9 @@ static void readline_field(const char *prompt, char *dst, size_t dstsz, int secr
 #define MGR_LIST_TOP    4
 #define MGR_DETAIL_MIN  16
 #define MGR_HELP " Enter:Connect | n:New | e:Edit | c:Clone | d:Del | S-Up/Dn:Order | q:Quit"
+
+static char g_mgr_msg[300];   // ヘルプバーの代わりに 1 回だけ出すメッセージ
+static int  g_mgr_msg_err;
 #define C_BAR   ESC "[1;37;44m"   // タイトルバー（青地に白）
 
 typedef struct {
@@ -734,80 +737,493 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
 
     move_xy(rows - 1, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
     move_xy(rows, 1);
-    wprint(C_HELP); wprint_w(MGR_HELP, cols - 1); wprint(RESET ESC "[K");
+    if (g_mgr_msg[0]) {  // 直前の操作の結果（次のキーで消える）
+        wprint(g_mgr_msg_err ? C_ERR " " : C_OK " "); wprint_w(g_mgr_msg, cols - 2);
+    } else {
+        wprint(C_HELP); wprint_w(MGR_HELP, cols - 1);
+    }
+    wprint(RESET ESC "[K");
 }
 
-static void edit_connection(Connection *c, int is_new) {
-    int cols; get_console_size(&cols, NULL);
-    wprint(ESC "[?25h" CLEAR);
-    wprint(is_new ? C_TITLE " Add New Connection\r\n" RESET
-                  : C_TITLE " Edit Connection\r\n"    RESET);
-    wprint(C_DIM); draw_hline(cols);
-    wprint(" (Press Enter to keep current value)\r\n\r\n" RESET);
-    char prompt[640];
-    snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "Name", c->name);
-    readline_field(prompt, c->name, sizeof(c->name), 0);
-    snprintf(prompt, sizeof(prompt), " %-16s [%.200s] : ", "Host/IP", c->host);
-    readline_field(prompt, c->host, sizeof(c->host), 0);
-    char port_tmp[16] = {0};
-    snprintf(prompt, sizeof(prompt), " %-16s [%d] : ", "Port", c->port);
-    readline_field(prompt, port_tmp, sizeof(port_tmp), 0);
-    if (port_tmp[0]) c->port = atoi(port_tmp);
-    snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "User", c->user);
-    readline_field(prompt, c->user, sizeof(c->user), 0);
-    wprint("\r\n");
+// ===== 接続先の編集フォーム ===================================
+// 1 画面のフォームで全項目をその場で編集する。Tab / ↑↓ で項目を移り、Ctrl-S か [ Save ] で保存、
+// ESC か [ Cancel ] で取り消し（変更があれば確認）。マウスで項目・認証方式・ボタンを選べる。
+//
+//   1          タイトルバー
+//   3..        Name / Host / Port / User、空行、Auth、Password（または Key file / Passphrase）、空行、Keepalive
+//   その下      [ Save ]   [ Cancel ]
+//   rows-4     区切り線
+//   rows-3..-2 選択中の項目の説明（エラーは赤）
+//   rows-1     区切り線
+//   rows       ヘルプバー（クリック可）
+static int    utf8_next_lower(const char *s, unsigned *cp);
+static size_t utf8_prev(const char *s, size_t i);
+static int    utf8_put(unsigned cp, char *out);
+static size_t utf8_del_word(const char *s, size_t i);
+static int    confirm_dialog(int cols, int rows, const char *color,
+                             const char *title, const char **lines, int nlines);
+
+enum { EF_NAME, EF_HOST, EF_PORT, EF_USER, EF_AUTH, EF_PASS, EF_KEY, EF_PHRASE, EF_KA,
+       EF_SAVE, EF_CANCEL, EF_COUNT };
+
+#define ED_HELP " Tab/Up/Dn:Field | Enter:Next | Ctrl-S:Save | ESC:Cancel | ^R:Show pass | ^U:Clear"
+#define C_INPUT   ESC "[0;37;48;5;237m"   // 入力欄
+#define C_INPUT_F ESC "[0;97;48;5;24m"    // 入力欄（選択中）
+#define ED_LABEL_X 5
+#define ED_BOX_X   19
+
+typedef struct {
+    Connection c;
+    char port[12], ka[12];
+    int  focus;          // EF_*
+    size_t cur;          // 入力欄のカーソル位置（バイト）
+    int  reveal;         // パスワード・パスフレーズを表示する
+    int  dirty;
+    char err[200];       // 説明欄に赤で出すエラー
+    int  row[EF_COUNT];  // 描画した行（0 = 非表示）
+    int  box_w;          // 入力欄の幅
+    int  start[EF_COUNT];// 入力欄の表示開始位置（表示文字列のバイト）
+    int  auth_x[2];      // Auth 行の "( ) Password" / "( ) Public key" の桁
+    int  save_x, cancel_x, btn_row;
+} EdState;
+
+static char *ed_buf(EdState *s, int f, size_t *size) {
+    switch (f) {
+    case EF_NAME:   *size = sizeof(s->c.name);       return s->c.name;
+    case EF_HOST:   *size = sizeof(s->c.host);       return s->c.host;
+    case EF_PORT:   *size = sizeof(s->port);         return s->port;
+    case EF_USER:   *size = sizeof(s->c.user);       return s->c.user;
+    case EF_PASS:   *size = sizeof(s->c.pass);       return s->c.pass;
+    case EF_KEY:    *size = sizeof(s->c.keyfile);    return s->c.keyfile;
+    case EF_PHRASE: *size = sizeof(s->c.passphrase); return s->c.passphrase;
+    case EF_KA:     *size = sizeof(s->ka);           return s->ka;
+    default:        *size = 0;                       return NULL;
+    }
+}
+static int ed_secret(int f)  { return f == EF_PASS || f == EF_PHRASE; }
+static int ed_numeric(int f) { return f == EF_PORT || f == EF_KA; }
+static int ed_visible(EdState *s, int f) {
+    if (f == EF_PASS) return s->c.auth_type == AUTH_PASSWORD;
+    if (f == EF_KEY || f == EF_PHRASE) return s->c.auth_type == AUTH_PUBKEY;
+    return 1;
+}
+static void ed_focus(EdState *s, int f) {
+    s->focus = f;
+    size_t sz; char *b = ed_buf(s, f, &sz);
+    s->cur = b ? strlen(b) : 0;   // 入った項目はカーソルを末尾に
+}
+static void ed_move(EdState *s, int d) {
+    int f = s->focus;
+    do { f = (f + d + EF_COUNT) % EF_COUNT; } while (!ed_visible(s, f));
+    ed_focus(s, f);
+}
+
+static const char *ed_hint(EdState *s) {
+    switch (s->focus) {
+    case EF_NAME:   return "Name shown in the list. Leave it empty to use the host.";
+    case EF_HOST:   return "Host name or IP address of the SSH server.";
+    case EF_PORT:   return "SSH port (1-65535, usually 22).";
+    case EF_USER:   return "Login user name.";
+    case EF_AUTH:   return "Space / Left / Right (or P / K) to switch: password, or a private key file.";
+    case EF_PASS:   return "Stored as plain text in connections.json. Empty = try none / empty password, then ask at login.";
+    case EF_KEY:    return "Path to the private key file, e.g. C:/Users/you/.ssh/id_ed25519";
+    case EF_PHRASE: return "Passphrase of the key (empty if none). Stored as plain text in connections.json.";
+    case EF_KA:     return "Seconds between keepalive packets. 0 = off.";
+    case EF_SAVE:   return "Save and go back to the list (Ctrl-S).";
+    default:        return "Discard the changes and go back to the list (ESC).";
+    }
+}
+
+// 入力欄の表示用文字列（伏せ字なら文字数ぶんの '*'）と、その中でのカーソル位置
+static void ed_disp(EdState *s, int f, char *out, size_t outsz, size_t *dcur) {
+    size_t sz; const char *b = ed_buf(s, f, &sz);
+    if (ed_secret(f) && !s->reveal) {
+        size_t n = 0, cn = 0;
+        for (size_t i = 0; b[i] && n < outsz - 1; ) {
+            unsigned cp; int nb = utf8_next_lower(b + i, &cp);
+            if (i < s->cur) cn++;
+            out[n++] = '*'; i += nb;
+        }
+        out[n] = '\0';
+        *dcur = (f == s->focus) ? cn : n;
+    } else {
+        safe_copy(out, outsz, b);
+        *dcur = (f == s->focus) ? s->cur : strlen(out);
+    }
+}
+
+// 表示文字列の byte 位置 → 元の文字列の byte 位置（伏せ字は 1 文字 = 1 バイトなので文字数で数える）
+static size_t ed_disp_to_buf(EdState *s, int f, size_t d) {
+    size_t sz; const char *b = ed_buf(s, f, &sz);
+    if (!(ed_secret(f) && !s->reveal)) return d;
+    size_t i = 0;
+    for (size_t k = 0; k < d && b[i]; k++) { unsigned cp; i += utf8_next_lower(b + i, &cp); }
+    return i;
+}
+
+static int u8_width_n(const char *s, size_t n) {
+    int w = 0;
+    for (size_t i = 0; i < n && s[i]; ) {
+        unsigned cp; int nb = utf8_next_lower(s + i, &cp);
+        w += utf8_display_width(cp); i += nb;
+    }
+    return w;
+}
+
+// 入力欄 1 つ（カーソルが常に見えるよう横にずらす）。戻り値はカーソルの桁（選択中のとき）
+static int ed_draw_box(EdState *s, int f, int y, int x, int w) {
+    char disp[1600]; size_t dcur;
+    ed_disp(s, f, disp, sizeof(disp), &dcur);
+    int iw = w - 2;               // 左右 1 桁ずつ余白
+    if (iw < 1) iw = 1;
+    size_t st = f == s->focus ? (size_t)s->start[f] : 0;   // 選択中でない欄は先頭から見せる
+    if (st > dcur) st = dcur;
+    while (f == s->focus && u8_width_n(disp + st, dcur - st) > iw - 1) {  // カーソルが右端より先 → 開始を進める
+        unsigned cp; st += utf8_next_lower(disp + st, &cp);
+    }
+    s->start[f] = (int)st;
+    move_xy(y, x);
+    wprint(f == s->focus ? C_INPUT_F : C_INPUT);
+    wprint(" ");
+    wprint_w(disp + st, iw);
+    wprint(" " RESET);
+    return x + 1 + u8_width_n(disp + st, dcur - st);
+}
+
+static void ed_label(EdState *s, int f, int y, const char *label) {
+    s->row[f] = y;
+    move_xy(y, 1); wprint(ESC "[K");
+    move_xy(y, 3);
+    if (f == s->focus) wprint(C_TITLE ">" RESET); else wprint(" ");
+    move_xy(y, ED_LABEL_X);
+    wprint(f == s->focus ? C_TITLE : "");
+    wprint(label);
+    wprint(RESET);
+}
+
+static void ed_draw(EdState *s, int is_new) {
+    int cols, rows; get_console_size(&cols, &rows);
+    int bw = cols - ED_BOX_X - 26;   // 右に補足を出す余地を残す
+    if (bw > 52) bw = 52;
+    if (bw < 12) bw = cols - ED_BOX_X - 1;
+    if (bw < 4) bw = 4;
+    s->box_w = bw;
+    for (int f = 0; f < EF_COUNT; f++) s->row[f] = 0;
+    int cur_x = 0, cur_y = 0;
+
+    out_begin();
+    wprint(ESC "[?25l");
+    // タイトルバー
+    char left[200];
+    if (is_new) safe_copy(left, sizeof(left), " sshftp  -  New Connection");
+    else snprintf(left, sizeof(left), " sshftp  -  Edit Connection%s%.100s",
+                  s->c.name[0] ? ": " : "", s->c.name);
+    const char *right = s->dirty ? "modified " : "";
+    int lw = utf8_str_width(left), rw = (int)strlen(right);
+    move_xy(1, 1);
+    wprint(C_BAR);
+    if (lw + rw <= cols) { wprint(left); wprint_w("", cols - lw - rw); wprint(right); }
+    else wprint_w(left, cols);
+    wprint(RESET ESC "[K");
+    move_xy(2, 1); wprint(ESC "[K");
+
+    static const struct { int f; const char *label; } text_fields[] = {
+        {EF_NAME, "Name"}, {EF_HOST, "Host / IP"}, {EF_PORT, "Port"}, {EF_USER, "User"},
+    };
+    int y = 3;
+    for (int i = 0; i < 4; i++, y++) {
+        int f = text_fields[i].f;
+        ed_label(s, f, y, text_fields[i].label);
+        int w = ed_numeric(f) ? 8 : bw;
+        int cx = ed_draw_box(s, f, y, ED_BOX_X, w);
+        if (f == s->focus) { cur_x = cx; cur_y = y; }
+        if (f == EF_PORT) { wprint(C_DIM "  1-65535" RESET); }
+    }
+    move_xy(y++, 1); wprint(ESC "[K");
+
+    // 認証方式（ラジオボタン）
+    ed_label(s, EF_AUTH, y, "Auth");
+    move_xy(y, ED_BOX_X);
+    int pw = s->c.auth_type == AUTH_PASSWORD;
+    s->auth_x[0] = ED_BOX_X;
+    s->auth_x[1] = ED_BOX_X + 17;
+    const char *on = s->focus == EF_AUTH ? C_SEL : C_OK;
+    wprint(pw ? on : ""); wprint(pw ? "(*) Password" : "( ) Password"); wprint(RESET);
+    wprint("     ");
+    wprint(!pw ? on : ""); wprint(!pw ? "(*) Public key" : "( ) Public key"); wprint(RESET);
+    y++;
+
+    if (pw) {
+        ed_label(s, EF_PASS, y, "Password");
+        int cx = ed_draw_box(s, EF_PASS, y, ED_BOX_X, bw);
+        if (s->focus == EF_PASS) { cur_x = cx; cur_y = y; }
+        wprint(C_DIM); wprint(s->c.pass[0] ? "" : "  empty = ask at login"); wprint(RESET);
+        y++;
+        move_xy(y++, 1); wprint(ESC "[K");
+    } else {
+        ed_label(s, EF_KEY, y, "Key file");
+        int cx = ed_draw_box(s, EF_KEY, y, ED_BOX_X, bw);
+        if (s->focus == EF_KEY) { cur_x = cx; cur_y = y; }
+        if (s->c.keyfile[0] && GetFileAttributesA(s->c.keyfile) == INVALID_FILE_ATTRIBUTES)
+            wprint(C_ERR "  not found" RESET);
+        else if (s->c.keyfile[0]) wprint(C_OK "  found" RESET);
+        y++;
+        ed_label(s, EF_PHRASE, y, "Passphrase");
+        cx = ed_draw_box(s, EF_PHRASE, y, ED_BOX_X, bw);
+        if (s->focus == EF_PHRASE) { cur_x = cx; cur_y = y; }
+        y++;
+    }
+    move_xy(y++, 1); wprint(ESC "[K");
+
+    ed_label(s, EF_KA, y, "Keepalive");
+    {
+        int cx = ed_draw_box(s, EF_KA, y, ED_BOX_X, 8);
+        if (s->focus == EF_KA) { cur_x = cx; cur_y = y; }
+        wprint(C_DIM "  sec  (0 = off)" RESET);
+    }
+    y++;
+    move_xy(y++, 1); wprint(ESC "[K");
+
+    // ボタン
+    s->btn_row = y; s->row[EF_SAVE] = s->row[EF_CANCEL] = y;
+    s->save_x = ED_BOX_X; s->cancel_x = ED_BOX_X + 12;
+    move_xy(y, 1); wprint(ESC "[K");
+    move_xy(y, s->save_x);
+    wprint(s->focus == EF_SAVE ? C_SEL "[ Save ]" RESET : C_OK "[ Save ]" RESET);
+    move_xy(y, s->cancel_x);
+    wprint(s->focus == EF_CANCEL ? C_SEL "[ Cancel ]" RESET : "[ Cancel ]");
+    y++;
+
+    // 空き行を消す → 説明欄 → ヘルプバー
+    int hint_top = rows - 4;
+    if (hint_top <= y) hint_top = y + 1;
+    for (int r = y; r < hint_top; r++) { move_xy(r, 1); wprint(ESC "[K"); }
+    move_xy(hint_top, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+    move_xy(hint_top + 1, 1); wprint(ESC "[K");
+    move_xy(hint_top + 1, 3);
+    if (s->err[0]) { wprint(C_ERR); wprint_w(s->err, cols - 4); }
+    else           { wprint_w(ed_hint(s), cols - 4); }
+    wprint(RESET);
+    move_xy(hint_top + 2, 1); wprint(ESC "[K");
+    move_xy(rows - 1, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+    move_xy(rows, 1);
+    wprint(C_HELP); wprint_w(ED_HELP, cols - 1); wprint(RESET ESC "[K");
+
+    if (cur_y) { move_xy(cur_y, cur_x); wprint(ESC "[?25h"); }
+    out_end();
+}
+
+// 入力内容を確かめる。問題があればその項目に移ってエラーを出し 0
+static int ed_validate(EdState *s) {
+    static const int all[] = { EF_NAME, EF_HOST, EF_USER, EF_PASS, EF_KEY, EF_PHRASE };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        size_t sz; const char *b = ed_buf(s, all[i], &sz);
+        if (ed_visible(s, all[i]) && strchr(b, '"')) {
+            ed_focus(s, all[i]);
+            safe_copy(s->err, sizeof(s->err), "A value cannot contain \" (double quote).");
+            return 0;
+        }
+    }
+    if (!s->c.host[0]) { ed_focus(s, EF_HOST); safe_copy(s->err, sizeof(s->err), "Host is required."); return 0; }
+    if (!s->c.user[0]) { ed_focus(s, EF_USER); safe_copy(s->err, sizeof(s->err), "User is required."); return 0; }
+    int port = atoi(s->port);
+    if (port < 1 || port > 65535) {
+        ed_focus(s, EF_PORT); safe_copy(s->err, sizeof(s->err), "Port must be 1-65535."); return 0;
+    }
+    if (s->c.auth_type == AUTH_PUBKEY && !s->c.keyfile[0]) {
+        ed_focus(s, EF_KEY); safe_copy(s->err, sizeof(s->err), "Key file is required for public key auth."); return 0;
+    }
+    return 1;
+}
+
+// フォームで c を編集する。保存したら 1（c を書き換える）、取り消したら 0（c はそのまま）
+static int edit_connection(Connection *c, int is_new) {
+    static const HelpKey help_map[] = {
+        {"Ctrl-S", 19}, {"ESC", KEY_ESC}, {"^R", 18}, {"^U", 21}, {"Enter", KEY_ENTER},
+    };
+    static EdState s;
+    memset(&s, 0, sizeof(s));
+    s.c = *c;
+    snprintf(s.port, sizeof(s.port), "%d", c->port);
+    snprintf(s.ka, sizeof(s.ka), "%d", c->keepalive > 0 ? c->keepalive : 0);
+    ed_focus(&s, is_new ? EF_HOST : EF_NAME);
+    g_key_raw = 1;   // 全角も文字として入力する
+    wprint(CLEAR);
+    int result = 0, pending = 0;
     while (1) {
-        wprintf2(" Auth [%s] (P=Password / K=Pubkey) : ",
-                 c->auth_type == AUTH_PUBKEY ? "Pubkey" : "Password");
-        char ch[16]; read_console_line(ch, sizeof(ch), 1);
-        if (!ch[0]) break;
-        if (ch[0] == 'p' || ch[0] == 'P') { c->auth_type = AUTH_PASSWORD; break; }
-        if (ch[0] == 'k' || ch[0] == 'K') { c->auth_type = AUTH_PUBKEY;   break; }
+        // 確認ダイアログなどの後でもマウスとリサイズ通知を受ける
+        SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
+                              ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
+        ed_draw(&s, is_new);
+        int key = pending ? pending : read_key();
+        pending = 0;
+        if (key != KEY_RESIZE && key != KEY_MOUSE) s.err[0] = '\0';
+        size_t sz;
+        char *b = ed_buf(&s, s.focus, &sz);
+        size_t len = b ? strlen(b) : 0;
+
+        if (key == KEY_MOUSE) {
+            int mx = g_mouse.x, my = g_mouse.y, rows;
+            get_console_size(NULL, &rows);
+            if (g_mouse.button != 1) continue;
+            if (my == rows) {
+                pending = help_key_at(ED_HELP, help_map, (int)(sizeof(help_map) / sizeof(help_map[0])), mx);
+                continue;
+            }
+            if (my == s.btn_row) {
+                if (mx >= s.save_x && mx < s.save_x + 8)       { ed_focus(&s, EF_SAVE);   pending = KEY_ENTER; }
+                if (mx >= s.cancel_x && mx < s.cancel_x + 10)  { ed_focus(&s, EF_CANCEL); pending = KEY_ENTER; }
+                continue;
+            }
+            for (int f = 0; f < EF_SAVE; f++) {
+                if (!s.row[f] || s.row[f] != my) continue;
+                if (f == EF_AUTH) {
+                    ed_focus(&s, EF_AUTH);
+                    int want = -1;
+                    if (mx >= s.auth_x[0] && mx < s.auth_x[0] + 12) want = AUTH_PASSWORD;
+                    if (mx >= s.auth_x[1] && mx < s.auth_x[1] + 14) want = AUTH_PUBKEY;
+                    if (want >= 0 && (int)s.c.auth_type != want) { s.c.auth_type = want; s.dirty = 1; }
+                    break;
+                }
+                ed_focus(&s, f);
+                int w = ed_numeric(f) ? 8 : s.box_w;
+                if (mx >= ED_BOX_X + 1 && mx < ED_BOX_X + w) {   // クリックした位置にカーソル
+                    char disp[1600]; size_t dcur;
+                    ed_disp(&s, f, disp, sizeof(disp), &dcur);
+                    size_t i = (size_t)s.start[f]; int col = ED_BOX_X + 1;
+                    while (disp[i]) {
+                        unsigned cp; int nb = utf8_next_lower(disp + i, &cp);
+                        int cw = utf8_display_width(cp);
+                        if (col + cw > mx) break;
+                        col += cw; i += nb;
+                    }
+                    s.cur = ed_disp_to_buf(&s, f, i);
+                }
+                break;
+            }
+            continue;
+        }
+
+        if (key == KEY_RESIZE) { wprint(CLEAR); continue; }
+        if (key == 19) {                                   // Ctrl-S
+            if (ed_validate(&s)) { result = 1; break; }
+            continue;
+        }
+        if (key == KEY_ESC || key == 0) {
+            if (s.dirty) {
+                int cols, rows; get_console_size(&cols, &rows);
+                const char *lines[] = { "Discard the changes to this connection?" };
+                int yes = confirm_dialog(cols, rows, C_YEL, "Discard?", lines, 1);
+                wprint(CLEAR);
+                if (!yes) continue;
+            }
+            break;
+        }
+        if (key == 18) { s.reveal = !s.reveal; continue; }  // Ctrl-R
+        if (key == KEY_TAB || key == KEY_DOWN) { ed_move(&s, +1); continue; }
+        if (key == KEY_UP) { ed_move(&s, -1); continue; }
+        if (key == KEY_ENTER) {
+            if (s.focus == EF_SAVE)   { if (ed_validate(&s)) { result = 1; break; } continue; }
+            if (s.focus == EF_CANCEL) { pending = KEY_ESC; continue; }
+            ed_move(&s, +1);
+            continue;
+        }
+
+        if (s.focus == EF_AUTH) {
+            int want = -1;
+            if (key == ' ' || key == KEY_LEFT || key == KEY_RIGHT)
+                want = s.c.auth_type == AUTH_PASSWORD ? AUTH_PUBKEY : AUTH_PASSWORD;
+            else if (key == 'p' || key == 'P') want = AUTH_PASSWORD;
+            else if (key == 'k' || key == 'K') want = AUTH_PUBKEY;
+            if (want >= 0 && (int)s.c.auth_type != want) { s.c.auth_type = want; s.dirty = 1; }
+            continue;
+        }
+        if (s.focus == EF_SAVE || s.focus == EF_CANCEL) {
+            if (key == KEY_LEFT || key == KEY_RIGHT) ed_focus(&s, s.focus == EF_SAVE ? EF_CANCEL : EF_SAVE);
+            continue;
+        }
+
+        // 入力欄の編集
+        switch (key) {
+        case KEY_LEFT:  if (s.cur > 0) s.cur = utf8_prev(b, s.cur); continue;
+        case KEY_RIGHT: if (s.cur < len) { unsigned cp; s.cur += utf8_next_lower(b + s.cur, &cp); } continue;
+        case KEY_HOME:  s.cur = 0; continue;
+        case KEY_END:   s.cur = len; continue;
+        case 8:                                            // Backspace
+            if (s.cur > 0) {
+                size_t p = utf8_prev(b, s.cur);
+                memmove(b + p, b + s.cur, len - s.cur + 1);
+                s.cur = p; s.dirty = 1;
+            }
+            continue;
+        case KEY_DEL:
+            if (s.cur < len) {
+                unsigned cp; int nb = utf8_next_lower(b + s.cur, &cp);
+                memmove(b + s.cur, b + s.cur + nb, len - s.cur - nb + 1);
+                s.dirty = 1;
+            }
+            continue;
+        case 21:                                           // Ctrl-U: 全部消す
+            if (len) { b[0] = '\0'; s.cur = 0; s.dirty = 1; }
+            continue;
+        case 23: {                                         // Ctrl-W: カーソルの前の 1 語
+            size_t p = utf8_del_word(b, s.cur);
+            if (p < s.cur) { memmove(b + p, b + s.cur, len - s.cur + 1); s.cur = p; s.dirty = 1; }
+            continue;
+        }
+        default: break;
+        }
+        char u[8]; int un = 0;
+        if (key == KEY_WCHAR && !ed_numeric(s.focus)) un = utf8_put(g_key_wch, u);
+        else if (key >= 32 && key < 127) {
+            if (ed_numeric(s.focus) && !(key >= '0' && key <= '9')) {
+                safe_copy(s.err, sizeof(s.err), "Digits only.");
+                continue;
+            }
+            u[0] = (char)key; un = 1;
+        }
+        if (!un) continue;
+        if (len + un >= sz) { safe_copy(s.err, sizeof(s.err), "Too long."); continue; }
+        memmove(b + s.cur + un, b + s.cur, len - s.cur + 1);
+        memcpy(b + s.cur, u, un);
+        s.cur += un; s.dirty = 1;
     }
-    wprint("\r\n");
-    wprint(C_DIM " ('-' = clear. Empty password = ask at login)\r\n" RESET);
-    if (c->auth_type == AUTH_PASSWORD) {
-        snprintf(prompt, sizeof(prompt), " %-16s [%s] : ",
-                 "Password", c->pass[0] ? "********" : "(none)");
-        readline_field(prompt, c->pass, sizeof(c->pass), 1);
-        c->keyfile[0] = c->passphrase[0] = '\0';
-    } else {
-        snprintf(prompt, sizeof(prompt), " %-16s [%s] : ", "Private Key", c->keyfile);
-        readline_field(prompt, c->keyfile, sizeof(c->keyfile), 0);
-        snprintf(prompt, sizeof(prompt), " %-16s [%s] : ",
-                 "Passphrase", c->passphrase[0] ? "********" : "(none)");
-        readline_field(prompt, c->passphrase, sizeof(c->passphrase), 1);
-        c->pass[0] = '\0';
-    }
-    wprint("\r\n");
-    char ka_tmp[16] = {0};
-    if (c->keepalive > 0)
-        snprintf(prompt, sizeof(prompt), " %-16s [%d sec] : ", "Keepalive", c->keepalive);
-    else
-        snprintf(prompt, sizeof(prompt), " %-16s [off] : ", "Keepalive");
-    wprint(C_DIM " (0=off, seconds between keepalive packets)\r\n" RESET);
-    readline_field(prompt, ka_tmp, sizeof(ka_tmp), 0);
-    if (ka_tmp[0]) c->keepalive = atoi(ka_tmp);
+    g_key_raw = 0;
+    wprint(ESC "[?25l");
+    if (!result) return 0;
+
+    // 保存: 数値を戻し、使わない認証方式の値は消す（従来どおり）
+    s.c.port = atoi(s.port);
+    s.c.keepalive = atoi(s.ka);
+    if (!s.c.name[0]) safe_copy(s.c.name, sizeof(s.c.name), s.c.host);
+    if (s.c.auth_type == AUTH_PASSWORD) s.c.keyfile[0] = s.c.passphrase[0] = '\0';
+    else s.c.pass[0] = '\0';
+    *c = s.c;
+    return 1;
 }
 
-static void mgr_add(void) {
-    if (g_conn_count >= MAX_CONNECTIONS) return;
-    Connection *c = &g_conns[g_conn_count];
-    memset(c, 0, sizeof(*c)); c->port = 22; c->keepalive = 60;
-    edit_connection(c, 1);
-    if (c->host[0] && c->user[0]) {
-        g_conn_count++; save_connections();
-        wprint(C_OK "\r\n Saved.\r\n" RESET);
-    } else {
-        wprint(C_ERR "\r\n host/user is empty, not saved.\r\n" RESET);
+// 追加したら 1
+static int mgr_add(void) {
+    if (g_conn_count >= MAX_CONNECTIONS) {
+        safe_copy(g_mgr_msg, sizeof(g_mgr_msg), "Too many connections.");
+        g_mgr_msg_err = 1;
+        return 0;
     }
-    Sleep(800);
+    Connection c;
+    memset(&c, 0, sizeof(c)); c.port = 22; c.keepalive = 60;
+    if (!edit_connection(&c, 1)) return 0;
+    g_conns[g_conn_count++] = c;
+    save_connections();
+    snprintf(g_mgr_msg, sizeof(g_mgr_msg), "Added: %s", c.name);
+    g_mgr_msg_err = 0;
+    return 1;
 }
 static void mgr_edit(int idx) {
     if (idx < 0 || idx >= g_conn_count) return;
-    edit_connection(&g_conns[idx], 0);
+    if (!edit_connection(&g_conns[idx], 0)) return;
     save_connections();
-    wprint(C_OK "\r\n Saved.\r\n" RESET); Sleep(800);
+    snprintf(g_mgr_msg, sizeof(g_mgr_msg), "Saved: %s", g_conns[idx].name);
+    g_mgr_msg_err = 0;
 }
 static void mgr_del(int idx) {
     if (idx < 0 || idx >= g_conn_count) return;
@@ -858,6 +1274,7 @@ static Connection *run_manager(void) {
 
         int key = pending ? pending : read_key();
         pending = 0;
+        if (key != KEY_RESIZE) g_mgr_msg[0] = '\0';
         if (key == KEY_MOUSE) {
             int my = g_mouse.y;
             if (g_mouse.wheel) {
@@ -917,8 +1334,7 @@ static Connection *run_manager(void) {
             break;
         case KEY_RESIZE: wprint(CLEAR); break;
         case 'n': case 'N':
-            mgr_add();
-            if (g_conn_count > 0) sel = g_conn_count - 1;  // 追加した行を選択（失敗時も末尾）
+            if (mgr_add()) sel = g_conn_count - 1;  // 追加した行を選択
             wprint(CLEAR);
             break;
         case 'e': case 'E':
@@ -932,7 +1348,11 @@ static Connection *run_manager(void) {
             snprintf(l1, sizeof(l1), "Delete connection: %s", c->name[0] ? c->name : "(no name)");
             snprintf(l2, sizeof(l2), "  %s@%s:%d", c->user, c->host, c->port);
             const char *lines[] = { l1, l2, "", "This cannot be undone." };
-            if (confirm_dialog(L.cols, L.rows, C_ERR, "Delete?", lines, 4)) mgr_del(sel);
+            if (confirm_dialog(L.cols, L.rows, C_ERR, "Delete?", lines, 4)) {
+                snprintf(g_mgr_msg, sizeof(g_mgr_msg), "Deleted: %s", c->name[0] ? c->name : c->host);
+                g_mgr_msg_err = 0;
+                mgr_del(sel);
+            }
             wprint(CLEAR);
             break;
         }
