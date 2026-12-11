@@ -255,41 +255,47 @@ static void goto_menu(void) {
     }
 }
 
-// c / x: マーク（なければ選択中の 1 件）を覚える。マークは外す
-static void clip_set(int cut) {
+// アクティブなペインのマーク（なければ選択中の 1 件）を clip に入れる。入れた件数（0 ならメッセージ済み）
+static int clip_fill(FilerClip *clip, int cut) {
     FilerPane *p = AP;
-    if (is_drive_list(p)) { fmsg(1, "Drives cannot be copied. Open a folder first."); return; }
+    if (is_drive_list(p)) { fmsg(1, "Drives cannot be copied. Open a folder first."); return 0; }
     static FilerEntry *tg[FILER_MAX];
     int n = pane_targets(p, tg);
-    if (!n) { fmsg(1, "Nothing selected"); return; }
-    g_clip.count = n; g_clip.cut = cut; g_clip.is_remote = p->is_remote;
-    safe_copy(g_clip.dir, sizeof(g_clip.dir), p->path);
-    for (int i = 0; i < n; i++) { g_clip.items[i] = *tg[i]; g_clip.items[i].marked = 0; }
-    clear_marks(p);
+    if (!n) { fmsg(1, "Nothing selected"); return 0; }
+    clip->count = n; clip->cut = cut; clip->is_remote = p->is_remote;
+    safe_copy(clip->dir, sizeof(clip->dir), p->path);
+    for (int i = 0; i < n; i++) { clip->items[i] = *tg[i]; clip->items[i].marked = 0; }
+    return n;
+}
+
+// :copy / :cut: 覚えるだけ（p で貼り付け）。マークは外す
+static void clip_set(int cut) {
+    int n = clip_fill(&g_clip, cut);
+    if (!n) return;
+    clear_marks(AP);
     if (n == 1) fmsg(0, "%s %s - press p in the destination folder", cut ? "Cut:" : "Copied:", g_clip.items[0].name);
     else        fmsg(0, "%s %d items - press p in the destination folder", cut ? "Cut" : "Copied", n);
 }
 
-// p: 覚えたものをアクティブなペインのフォルダへ貼り付ける（ローカル↔リモートの転送も）
-static void paste_clip(void) {
-    FilerPane *p = AP;
-    if (!g_clip.count) { fmsg(1, "Nothing to paste (c: copy / x: cut first)"); return; }
-    if (is_drive_list(p)) { fmsg(1, "Open a folder first (cannot paste into the drive list)"); return; }
-    int sr = g_clip.is_remote, dr = p->is_remote, cut = g_clip.cut, n = g_clip.count;
-    int same_dir = sr == dr && path_eq(dr, g_clip.dir, p->path);
-    if (same_dir && cut) { fmsg(1, "Already in this folder"); return; }
+// clip の項目を p のフォルダへコピー / 移動する（確認ダイアログあり。ローカル↔リモートの転送も）。
+// 移動できたものは clip から外す
+static int transfer_items(FilerClip *clip, FilerPane *p) {
+    if (is_drive_list(p)) { fmsg(1, "Open a folder first (cannot paste into the drive list)"); return 0; }
+    int sr = clip->is_remote, dr = p->is_remote, cut = clip->cut, n = clip->count;
+    int same_dir = sr == dr && path_eq(dr, clip->dir, p->path);
+    if (same_dir && cut) { fmsg(1, "Already in this folder"); return 0; }
 
     static char dname[FILER_MAX][512];
     static int exists[FILER_MAX], bad[FILER_MAX], okd[FILER_MAX];
     static FilerEntry *items[FILER_MAX];
     int nex = 0, nbad = 0;
     for (int i = 0; i < n; i++) {
-        FilerEntry *e = &g_clip.items[i];
+        FilerEntry *e = &clip->items[i];
         char src[1600], dst[1600];
         items[i] = e; exists[i] = bad[i] = okd[i] = 0;
         if (same_dir) { unique_copy_name(dr, p->path, e->name, e->is_dir, dname[i], sizeof(dname[i])); continue; }
         safe_copy(dname[i], sizeof(dname[i]), e->name);
-        path_join(sr, g_clip.dir, e->name, src, sizeof(src));
+        path_join(sr, clip->dir, e->name, src, sizeof(src));
         path_join(dr, p->path, e->name, dst, sizeof(dst));
         if (sr == dr && e->is_dir && path_within(dr, p->path, src)) { bad[i] = 1; nbad++; continue; }
         exists[i] = fs_stat(dr, dst, NULL);
@@ -301,7 +307,7 @@ static void paste_clip(void) {
     static DlgLines dl; dl.n = 0;
     dlg_add_items(&dl, verb, items, n, exists, g_fu.rows, 6);
     dlg_add(&dl, "");
-    dlg_add(&dl, "From: [%s] %.1000s", sr ? "Remote" : "Local", g_clip.dir);
+    dlg_add(&dl, "From: [%s] %.1000s", sr ? "Remote" : "Local", clip->dir);
     dlg_add(&dl, "To:   [%s] %.1000s", dr ? "Remote" : "Local", p->path);
     if (nex || nbad || cut || same_dir) dlg_add(&dl, "");
     if (nex)  dlg_add(&dl, "!! %d item%s already exist%s here.", nex, nex == 1 ? "" : "s", nex == 1 ? "s" : "");
@@ -314,10 +320,10 @@ static void paste_clip(void) {
         static const int ky[] = { 'o', 's', 'c' };
         mode = choose_dialog(g_fu.cols, g_fu.rows, C_ERR, cut ? "Move & Overwrite?" : "Copy & Overwrite?",
                              dl.ptr, dl.n, lb, ky, 3, 'c', 'c');
-        if (mode == 'c') { fmsg(0, "Canceled"); return; }
+        if (mode == 'c') { fmsg(0, "Canceled"); return 0; }
     } else if (!confirm_dialog(g_fu.cols, g_fu.rows, cut ? C_YEL : C_TITLE,
                                cut ? "Move?" : "Copy?", dl.ptr, dl.n)) {
-        fmsg(0, "Canceled"); return;
+        fmsg(0, "Canceled"); return 0;
     }
     filer_draw();  // ダイアログを消す
 
@@ -327,7 +333,7 @@ static void paste_clip(void) {
         if (exists[i] && mode == 's') { skipped++; continue; }
         FilerEntry *e = items[i];
         char src[1600], dst[1600], lbl[320];
-        path_join(sr, g_clip.dir, e->name, src, sizeof(src));
+        path_join(sr, clip->dir, e->name, src, sizeof(src));
         path_join(dr, p->path, dname[i], dst, sizeof(dst));
         if (n > 1) snprintf(lbl, sizeof(lbl), "%s [%d/%d] %.200s", verb, i + 1, n, e->name);
         else       snprintf(lbl, sizeof(lbl), "%s: %.200s", verb, e->name);
@@ -360,8 +366,8 @@ static void paste_clip(void) {
     if (first >= 0) safe_copy(first_name, sizeof(first_name), dname[first]);
     if (cut) {  // 移動できたものはクリップボードから外す（失敗・飛ばしたものは p でやり直せる）
         int k = 0;
-        for (int i = 0; i < n; i++) if (!okd[i]) g_clip.items[k++] = g_clip.items[i];
-        g_clip.count = k;
+        for (int i = 0; i < n; i++) if (!okd[i]) clip->items[k++] = clip->items[i];
+        clip->count = k;
     }
     pane_reload(&g_panes[0]);
     pane_reload(&g_panes[1]);
@@ -370,6 +376,22 @@ static void paste_clip(void) {
     if (skipped) snprintf(sk, sizeof(sk), ", %d skipped", skipped);
     if (failed) fmsg(1, "%s: %d done, %d failed%s", verb, done, failed, sk);
     else        fmsg(0, "%s %d item%s%s", cut ? "Moved" : "Copied", done, done == 1 ? "" : "s", sk);
+    return 1;
+}
+
+// p: :copy / :cut で覚えたものをアクティブなペインのフォルダへ貼り付ける
+static void paste_clip(void) {
+    if (!g_clip.count) { fmsg(1, "Nothing to paste (:copy / :cut first)"); return; }
+    transfer_items(&g_clip, AP);
+}
+
+// c / x: マーク（なければ選択中の 1 件）を反対側のペインのフォルダへコピー / 移動する（確認あり）。
+// 実行したらマークを外す（取り消したら残す）
+static void transfer_to_other(int cut) {
+    static FilerClip tmp;
+    if (!clip_fill(&tmp, cut)) return;
+    FilerPane *src = AP;
+    if (transfer_items(&tmp, &g_panes[1 - g_fu.active])) clear_marks(src);
 }
 
 // d: 削除（マーク全部か選択中の 1 件。要確認）
@@ -762,8 +784,8 @@ void run_filer(LIBSSH2_SESSION *session, Connection *c) {
         case 'g': goto_menu(); break;
         case '/': case 'f': search_mode(); break;
         case ':': command_mode(); break;
-        case 'c': clip_set(0); break;
-        case 'x': clip_set(1); break;
+        case 'c': transfer_to_other(0); break;
+        case 'x': transfer_to_other(1); break;
         case 'p': paste_clip(); break;
         case 'r': rename_selected(NULL); break;
         case 'd': case KEY_DEL: delete_selected(); break;

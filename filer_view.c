@@ -501,7 +501,7 @@ static void draw_fcmdline(void) {
         return;
     }
     static const struct { const char *s; int key; } nor[] = {
-        {"/:Search", '/'}, {"Space:Mark", ' '}, {"c:Copy", 'c'}, {"x:Cut", 'x'}, {"p:Paste", 'p'},
+        {"/:Search", '/'}, {"Space:Mark", ' '}, {"c:Copy", 'c'}, {"x:Move", 'x'},
         {"d:Del", 'd'}, {"r:Rename", 'r'}, {"Tab:Pane", KEY_TAB}, {"g:Goto", 'g'},
         {"::Cmd", ':'}, {"?:Help", '?'}, {"q:Close", 'q'},
     }, ins[] = {
@@ -568,10 +568,11 @@ void filer_help(void) {
         "    gh / g/                Home (~) / root (local root = drive list)",
         "",
         "  Files",
-        "    c / x                  Copy / cut to the clipboard (Copy N / Cut N in the status line)",
-        "    p                      Paste into this pane's folder: Local <-> Remote transfers too.",
+        "    c / x                  Copy / move to the other pane's folder: Local <-> Remote transfers too.",
+        "                           Acts on the marked items (or the selected one).",
         "                           Always asks first; if names clash: Overwrite / Skip existing / Cancel.",
-        "                           A copy pasted into the same folder gets a _copy name.",
+        "                           A copy into the same folder gets a _copy name.",
+        "    :copy / :cut, then p   Remember items and paste into this pane's folder (Copy N / Cut N)",
         "    d / Delete             Delete (asks first; folders are deleted recursively)",
         "    r                      Rename",
         "    y                      Copy the full path(s) to the Windows clipboard",
