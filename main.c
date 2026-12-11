@@ -1278,14 +1278,18 @@ static Connection *run_manager(void) {
         if (key == KEY_MOUSE) {
             int my = g_mouse.y;
             if (g_mouse.wheel) {
-                // ホイール: 3 行スクロール、選択行は画面内に追従
+                // ホイール: 選択行とビューを一緒に動かす（端で回り込まない）。
+                // 一覧が画面に収まるときは 1 行ずつ、収まらないときは 3 行ずつ
+                if (g_conn_count <= 0) continue;
+                int step = g_conn_count > L.visible ? 3 : 1;
                 int maxs = g_conn_count - L.visible; if (maxs < 0) maxs = 0;
-                scroll -= g_mouse.wheel * 3;
+                sel    -= g_mouse.wheel * step;
+                scroll -= g_mouse.wheel * step;
+                if (sel < 0) sel = 0;
+                if (sel > g_conn_count - 1) sel = g_conn_count - 1;
                 if (scroll < 0) scroll = 0;
                 if (scroll > maxs) scroll = maxs;
-                if (sel < scroll) sel = scroll;
-                if (sel >= scroll + L.visible) sel = scroll + L.visible - 1;
-                continue;
+                continue;  // 選択行が見えるようにループ先頭で scroll を合わせ直す
             }
             if (my == L.rows) {  // ヘルプバー
                 if (g_mouse.button == 1) pending = help_key_at(MGR_HELP, help_map,
