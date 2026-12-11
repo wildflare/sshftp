@@ -23,6 +23,12 @@
     (LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IXGRP | \
      LIBSSH2_SFTP_S_IROTH | LIBSSH2_SFTP_S_IXOTH)
 
+// libssh2 の呼び出し call を、EAGAIN（非ブロッキングでまだ終わっていない）の間 10ms おきに繰り返し、結果を rc に入れる
+#define SSH_RETRY(rc, call) while (((rc) = (call)) == LIBSSH2_ERROR_EAGAIN) Sleep(10)
+// 後片付け（close・free・disconnect）用の SSH_RETRY。相手が応えないときに終了処理で固まらないよう 3 秒で諦める
+#define SSH_RETRY_CLEANUP(rc, call) \
+    for (int retry_ = 0; ((rc) = (call)) == LIBSSH2_ERROR_EAGAIN && retry_ < 300; retry_++) Sleep(10)
+
 // ===== 型定義 =================================================
 typedef enum { AUTH_PASSWORD = 0, AUTH_PUBKEY = 1 } AuthType;
 
@@ -67,9 +73,6 @@ typedef struct {
     char       filter[256];         // ファジー検索の絞り込み文字列
 } FilerPane;
 
-typedef struct { LIBSSH2_CHANNEL *ch; char host[256]; } RecvArgs;
-typedef struct { LIBSSH2_CHANNEL *ch; LIBSSH2_SESSION *session; int keepalive; } ResizeArgs;
-
 // ===== グローバル =============================================
 static Connection g_conns[MAX_CONNECTIONS];
 static int        g_conn_count = 0;
@@ -108,38 +111,69 @@ static void safe_copy(char *dst, size_t dstsz, const char *src) {
     memcpy(dst, src, n);
     dst[n] = '\0';
 }
+// ===== UTF-8 ==================================================
+// 1 文字読み、コードポイントを *cp に入れてバイト数を返す。不正なバイト（途中で切れた文字を含む）は
+// そのバイト値で 1 バイト。s が "" なら *cp = 0 で 1
+static int utf8_next(const char *s, unsigned *cp) {
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned c; int n;
+    if      (*p < 0x80)               { *cp = *p; return 1; }
+    else if (*p >= 0xC0 && *p < 0xE0) { c = *p & 0x1F; n = 2; }
+    else if (*p >= 0xE0 && *p < 0xF0) { c = *p & 0x0F; n = 3; }
+    else if (*p >= 0xF0 && *p < 0xF8) { c = *p & 0x07; n = 4; }
+    else { *cp = *p; return 1; }
+    for (int i = 1; i < n; i++) {
+        if ((p[i] & 0xC0) != 0x80) { *cp = *p; return 1; }
+        c = (c << 6) | (p[i] & 0x3F);
+    }
+    *cp = c;
+    return n;
+}
+// utf8_next と同じだが英字（半角・全角）は小文字にする（ファジー検索の大小文字無視用）
+static int utf8_next_lower(const char *s, unsigned *cp) {
+    int n = utf8_next(s, cp);
+    if ((*cp >= 'A' && *cp <= 'Z') || (*cp >= 0xFF21 && *cp <= 0xFF3A)) *cp += 32;
+    return n;
+}
+// コードポイントを UTF-8 で out に書き、バイト数を返す
+static int utf8_put(unsigned cp, char *out) {
+    if (cp < 0x80)    { out[0] = (char)cp; return 1; }
+    if (cp < 0x800)   { out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) { out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+    out[0] = (char)(0xF0 | (cp >> 18)); out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[3] = (char)(0x80 | (cp & 0x3F)); return 4;
+}
+// i バイト目の 1 文字前の位置
+static size_t utf8_prev(const char *s, size_t i) {
+    while (i > 0) { i--; if (((unsigned char)s[i] & 0xC0) != 0x80) break; }
+    return i;
+}
+// i バイト目より前の 1 語（空白区切り）の先頭の位置（Ctrl-w 用）
+static size_t utf8_del_word(const char *s, size_t i) {
+    while (i > 0 && s[i-1] == ' ') i--;
+    while (i > 0 && s[i-1] != ' ') i = utf8_prev(s, i);
+    return i;
+}
+
 // UTF-16 → UTF-8 変換。*hi は前回読み取り末尾で分断された上位サロゲート（無ければ 0）。
-// 不正な（対にならない）サロゲートは U+FFFD にする。戻り値は出力バイト数。
+// 不正な（対にならない）サロゲートは U+FFFD にする。戻り値は出力バイト数（out は n * 3 + 4 バイト以上）
 static int utf16_to_utf8(const wchar_t *w, int n, char *out, wchar_t *hi) {
     int o = 0;
     for (int i = 0; i < n; i++) {
         unsigned cp = w[i];
         if (*hi) {
+            unsigned h = *hi;
+            *hi = 0;
             if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                cp = 0x10000 + (((unsigned)*hi - 0xD800) << 10) + (cp - 0xDC00);
-                *hi = 0;
-            } else {
-                *hi = 0;
-                out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD;
+                o += utf8_put(0x10000 + ((h - 0xD800) << 10) + (cp - 0xDC00), out + o);
+                continue;
             }
+            o += utf8_put(0xFFFD, out + o);
         }
         if (cp >= 0xD800 && cp <= 0xDBFF) { *hi = (wchar_t)cp; continue; }
         if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
-        if (cp < 0x80) {
-            out[o++] = (char)cp;
-        } else if (cp < 0x800) {
-            out[o++] = (char)(0xC0 | (cp >> 6));
-            out[o++] = (char)(0x80 | (cp & 0x3F));
-        } else if (cp < 0x10000) {
-            out[o++] = (char)(0xE0 | (cp >> 12));
-            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[o++] = (char)(0x80 | (cp & 0x3F));
-        } else {
-            out[o++] = (char)(0xF0 | (cp >> 18));
-            out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-            out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            out[o++] = (char)(0x80 | (cp & 0x3F));
-        }
+        o += utf8_put(cp, out + o);
     }
     return o;
 }
@@ -211,14 +245,16 @@ static void load_connections(void) {
     g_conn_count = 0;
     FILE *f = fopen(g_config_path, "r"); if (!f) return;
     fseek(f, 0, SEEK_END); long sz = ftell(f); rewind(f);
-    char *buf = malloc(sz + 1); if (!buf) { fclose(f); return; }
-    fread(buf, 1, sz, f); buf[sz] = '\0'; fclose(f);
-    const char *p = buf;
+    char *buf = sz >= 0 ? malloc((size_t)sz + 1) : NULL;
+    if (!buf) { fclose(f); return; }
+    buf[fread(buf, 1, (size_t)sz, f)] = '\0';
+    fclose(f);
+    char *p = buf;
     while (g_conn_count < MAX_CONNECTIONS) {
         p = strchr(p, '{'); if (!p) break;
-        const char *end = strchr(p + 1, '}'); if (!end) break;
-        size_t bl = end - p + 1;
-        char *blk = malloc(bl + 1); memcpy(blk, p, bl); blk[bl] = '\0';
+        char *end = strchr(p + 1, '}'); if (!end) break;
+        *end = '\0';           // 1 件ぶん（{ 〜 }）だけを jval に見せる
+        const char *blk = p;
         Connection *c = &g_conns[g_conn_count];
         memset(c, 0, sizeof(*c)); c->port = 22; c->keepalive = 60;
         char tmp[16];
@@ -231,7 +267,6 @@ static void load_connections(void) {
         jval(blk, "passphrase", c->passphrase, sizeof(c->passphrase));
         if (jval(blk, "auth_type",  tmp, sizeof(tmp))) c->auth_type = atoi(tmp);
         if (jval(blk, "keepalive",  tmp, sizeof(tmp))) c->keepalive = atoi(tmp);
-        free(blk);
         if (c->host[0] && c->user[0]) g_conn_count++;
         p = end + 1;
     }
@@ -265,6 +300,7 @@ static void save_connections(void) {
 #define C_ERR   ESC "[1;31m"
 #define C_OK    ESC "[1;32m"
 #define C_YEL   ESC "[1;33m"
+#define C_BAR   ESC "[1;37;44m"   // タイトルバー（青地に白）
 
 static char g_dir_color[40] = ESC "[1;34m";  // フォルダ色（LS_COLORS で上書き）
 
@@ -280,8 +316,7 @@ static void out_flush(void) {
 static void out_begin(void) { g_otid = GetCurrentThreadId(); }
 static void out_end(void)   { out_flush(); g_otid = 0; }
 
-static void wprint(const char *s) {
-    size_t n = strlen(s);
+static void wprint_n(const char *s, size_t n) {
     if (g_otid && g_otid == GetCurrentThreadId() && n <= sizeof(g_obuf)) {
         // 文字列は丸ごと入れる（UTF-8 の途中で WriteConsole を分けない）
         if (g_olen + n > sizeof(g_obuf)) out_flush();
@@ -290,13 +325,26 @@ static void wprint(const char *s) {
     }
     DWORD w; WriteConsoleA(g_hOut, s, (DWORD)n, &w, NULL);
 }
+static void wprint(const char *s) { wprint_n(s, strlen(s)); }
 static void wprintf2(const char *fmt, ...) {
     char buf[2048]; va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     wprint(buf);
 }
 static void move_xy(int r, int c) { wprintf2(ESC "[%d;%dH", r, c); }
-static void clr_line(void)        { wprint(ESC "[2K"); }
+
+// ch を n 個出す（n <= 0 なら何もしない）
+static void put_repeat(char ch, int n) {
+    char b[256];
+    memset(b, ch, sizeof(b));
+    while (n > 0) {
+        int k = n < (int)sizeof(b) ? n : (int)sizeof(b);
+        wprint_n(b, (size_t)k);
+        n -= k;
+    }
+}
+static void put_spaces(int n) { put_repeat(' ', n); }
+static void put_dashes(int n) { put_repeat('-', n); }
 
 static void get_console_size(int *cols, int *rows) {
     CONSOLE_SCREEN_BUFFER_INFO csbi;
@@ -309,25 +357,29 @@ static void get_console_size(int *cols, int *rows) {
     if (rows) *rows = r;
 }
 
-static void draw_hline(int cols) {
-    char line[512];
-    int n = cols < (int)sizeof(line)-2 ? cols : (int)sizeof(line)-2;
-    memset(line, '-', n); line[n] = '\0';
-    wprint(line); wprint("\r\n");
-}
-
 // ===== コンソールモード管理 ===================================
 static void tui_restore(void) {
     if (g_hIn  != INVALID_HANDLE_VALUE) SetConsoleMode(g_hIn,  g_orig_in_mode);
     if (g_hOut != INVALID_HANDLE_VALUE) SetConsoleMode(g_hOut, g_orig_out_mode);
 }
+// キー入力だけ受ける（マウスなし・簡易編集なし）
+static void plain_input_mode(void) {
+    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
+}
+// マウスとリサイズ通知も受ける（マネージャー・編集画面・ファイラー）。
+// ENABLE_EXTENDED_FLAGS 付きで ENABLE_QUICK_EDIT_MODE を外すので、クリックが範囲選択に取られない
+static void mouse_input_mode(void) {
+    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
+                          ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
+}
+
 static void tui_init(void) {
     g_hIn  = GetStdHandle(STD_INPUT_HANDLE);
     g_hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     GetConsoleMode(g_hIn,  &g_orig_in_mode);
     GetConsoleMode(g_hOut, &g_orig_out_mode);
     SetConsoleMode(g_hOut, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-    SetConsoleMode(g_hIn,  ENABLE_PROCESSED_INPUT  | ENABLE_EXTENDED_FLAGS);
+    plain_input_mode();
     SetConsoleCP(CP_UTF8); SetConsoleOutputCP(CP_UTF8);
     atexit(tui_restore);
 }
@@ -358,47 +410,48 @@ static int utf8_display_width(unsigned cp) {
     return 1;
 }
 
-// UTF-8 文字列の表示幅（全角=2）
-static int utf8_str_width(const char *s) {
-    const unsigned char *p = (const unsigned char *)s;
+// UTF-8 文字列の先頭 n バイトの表示幅（全角=2）
+static int utf8_width_n(const char *s, size_t n) {
     int w = 0;
-    while (*p) {
-        unsigned cp; int bytes;
-        if      (*p < 0x80) { cp = *p;        bytes = 1; }
-        else if (*p < 0xE0) { cp = *p & 0x1F; bytes = 2; }
-        else if (*p < 0xF0) { cp = *p & 0x0F; bytes = 3; }
-        else                { cp = *p & 0x07; bytes = 4; }
-        int i;
-        for (i = 1; i < bytes && p[i]; i++) cp = (cp << 6) | (p[i] & 0x3F);
-        w += utf8_display_width(cp); p += i;
+    for (size_t i = 0; i < n && s[i]; ) {
+        unsigned cp;
+        i += utf8_next(s + i, &cp);
+        w += utf8_display_width(cp);
     }
     return w;
 }
+static int utf8_str_width(const char *s) { return utf8_width_n(s, (size_t)-1); }
 
+// s をちょうど width 桁で出す（はみ出す文字は出さず、足りない分は空白で埋める）
 static void wprint_w(const char *s, int width) {
-    const unsigned char *p = (const unsigned char *)s;
-    char buf[2048]; int bi = 0, used = 0;
-    while (*p) {
-        unsigned cp; int bytes;
-        if      (*p < 0x80) { cp = *p;        bytes = 1; }
-        else if (*p < 0xE0) { cp = *p & 0x1F; bytes = 2; }
-        else if (*p < 0xF0) { cp = *p & 0x0F; bytes = 3; }
-        else                { cp = *p & 0x07;  bytes = 4; }
-        for (int i = 1; i < bytes && p[i]; i++) cp = (cp << 6) | (p[i] & 0x3F);
+    char buf[2048];
+    int bi = 0, used = 0;
+    while (*s) {
+        unsigned cp;
+        int nb = utf8_next(s, &cp);
         int cw = utf8_display_width(cp);
-        if (used + cw > width) break;
-        if (bi + bytes < (int)sizeof(buf) - 1) { memcpy(buf + bi, p, bytes); bi += bytes; }
-        used += cw; p += bytes;
+        if (used + cw > width || bi + nb >= (int)sizeof(buf)) break;
+        memcpy(buf + bi, s, nb);
+        bi += nb; used += cw; s += nb;
     }
-    buf[bi] = '\0';
-    wprint(buf);
-    int pad = width - used;
-    if (pad > 0) {
-        char spaces[512];
-        if (pad > (int)sizeof(spaces)-1) pad = (int)sizeof(spaces)-1;
-        memset(spaces, ' ', pad); spaces[pad] = '\0';
-        wprint(spaces);
-    }
+    wprint_n(buf, (size_t)bi);
+    put_spaces(width - used);
+}
+
+// 1 行目のタイトルバー（青地。左に left、右端に right）
+static void draw_title_bar(int cols, const char *left, const char *right) {
+    int lw = utf8_str_width(left), rw = utf8_str_width(right);
+    move_xy(1, 1);
+    wprint(C_BAR);
+    if (lw + rw <= cols) { wprint(left); put_spaces(cols - lw - rw); wprint(right); }
+    else wprint_w(left, cols);
+    wprint(RESET ESC "[K");
+}
+
+// 区切り線（薄い色で 1 行ぶん）
+static void draw_rule(int row, int cols) {
+    move_xy(row, 1);
+    wprint(C_DIM); put_dashes(cols); wprint(RESET);
 }
 
 // ===== キー入力 ===============================================
@@ -406,6 +459,8 @@ static void wprint_w(const char *s, int width) {
 #define KEY_DOWN     1002
 #define KEY_LEFT     1003
 #define KEY_RIGHT    1004
+#define CTRL(c)      ((c) & 0x1F)  // Ctrl+英字の制御文字（CTRL('u') = 21）
+#define KEY_BS       8             // Backspace（= Ctrl-h）
 #define KEY_ENTER    13
 #define KEY_ESC      27
 #define KEY_TAB      9
@@ -549,13 +604,50 @@ static int help_key_at(const char *s, const HelpKey *map, int nmap, int x) {
     return 0;
 }
 
-// コンソールから 1 行読んで UTF-8 で返す（改行は除去）。
+// 1 行の入力欄で編集キーを処理する。buf は sz バイト、*cur はカーソルのバイト位置。
+// ← → Home End でカーソル移動、Backspace / Delete / Ctrl-w（前の 1 語）/ Ctrl-u（全部）で削除、
+// ASCII の印字文字と KEY_WCHAR はカーソル位置に挿入する
+enum { LE_NONE,      // 編集キーではない
+       LE_MOVED,     // カーソルが動いた（または何も起きなかった）
+       LE_CHANGED,   // 中身が変わった
+       LE_FULL };    // 入りきらないので入れなかった
+static int line_edit(char *buf, size_t sz, size_t *cur, int key) {
+    size_t len = strlen(buf), c = *cur < len ? *cur : len, from;
+    unsigned cp;
+    switch (key) {
+    case KEY_LEFT:  *cur = utf8_prev(buf, c); return LE_MOVED;
+    case KEY_RIGHT: *cur = c < len ? c + utf8_next(buf + c, &cp) : c; return LE_MOVED;
+    case KEY_HOME:  *cur = 0;   return LE_MOVED;
+    case KEY_END:   *cur = len; return LE_MOVED;
+    // 削除は [from, c) を詰める
+    case KEY_BS:    from = utf8_prev(buf, c); break;
+    case CTRL('w'): from = utf8_del_word(buf, c); break;
+    case CTRL('u'): from = 0; c = len; break;
+    case KEY_DEL:   from = c; if (c < len) c += utf8_next(buf + c, &cp); break;
+    default: {
+        char u[8]; int un = 0;
+        if (key == KEY_WCHAR) un = utf8_put(g_key_wch, u);
+        else if (key >= 32 && key < 127) { u[0] = (char)key; un = 1; }
+        if (!un) return LE_NONE;
+        if (len + un >= sz) return LE_FULL;
+        memmove(buf + c + un, buf + c, len - c + 1);
+        memcpy(buf + c, u, un);
+        *cur = c + un;
+        return LE_CHANGED;
+    }
+    }
+    *cur = from;
+    if (from == c) return LE_MOVED;
+    memmove(buf + from, buf + c, len - c + 1);
+    return LE_CHANGED;
+}
+
+// プロンプトを出してパスワードを 1 行読む（エコーなし。UTF-8 で返す）。
 // ReadFile は入力 CP=65001 で非 ASCII を NUL に化かすため ReadConsoleW を使う。
 // バッファに収まらない長い行は残りを読み捨てる（次の入力に漏れないように）。
-static void read_console_line(char *out, size_t outsz, int echo) {
-    DWORD mode = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
-    if (!echo) mode &= ~ENABLE_ECHO_INPUT;
-    SetConsoleMode(g_hIn, mode);
+static void read_password(const char *prompt, char *out, size_t outsz) {
+    wprint(prompt);
+    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT);
     wchar_t w[512]; DWORD wn = 0;
     if (!ReadConsoleW(g_hIn, w, sizeof(w)/sizeof(w[0]) - 1, &wn, NULL)) wn = 0;
     int has_nl = 0;
@@ -565,22 +657,13 @@ static void read_console_line(char *out, size_t outsz, int echo) {
         while (ReadConsoleW(g_hIn, junk, 256, &jn, NULL) && jn > 0 &&
                junk[jn-1] != L'\n') ;
     }
-    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
+    plain_input_mode();
+    wprint("\r\n");
     char tmp[sizeof(w)/sizeof(w[0]) * 3 + 4]; wchar_t hi = 0;
     int n = utf16_to_utf8(w, (int)wn, tmp, &hi);
-    if (hi) { tmp[n++] = (char)0xEF; tmp[n++] = (char)0xBF; tmp[n++] = (char)0xBD; }
+    if (hi) n += utf8_put(0xFFFD, tmp + n);
     tmp[n] = '\0';
     safe_copy(out, outsz, tmp);
-}
-
-static void readline_field(const char *prompt, char *dst, size_t dstsz, int secret) {
-    wprint(prompt);
-    char tmp[1600];
-    read_console_line(tmp, sizeof(tmp), !secret);
-    if (secret) wprint("\r\n");
-    // 秘密項目は "-" 単独で空にする（Enter のみは現在値維持）
-    if (secret && strcmp(tmp, "-") == 0) dst[0] = '\0';
-    else if (tmp[0]) safe_copy(dst, dstsz, tmp);
 }
 
 // ===== 接続先マネージャー =====================================
@@ -599,7 +682,6 @@ static void readline_field(const char *prompt, char *dst, size_t dstsz, int secr
 
 static char g_mgr_msg[300];   // ヘルプバーの代わりに 1 回だけ出すメッセージ
 static int  g_mgr_msg_err;
-#define C_BAR   ESC "[1;37;44m"   // タイトルバー（青地に白）
 
 typedef struct {
     int cols, rows;
@@ -634,7 +716,7 @@ static void mgr_layout(MgrLayout *L) {
 
 // 行の残りを埋めて色を戻す（選択行は全幅反転にするため空白で埋める）
 static void mgr_fill(int used, int cols, int fill) {
-    if (fill && cols - used > 0) wprint_w("", cols - used);
+    if (fill) put_spaces(cols - used);
     wprint(RESET ESC "[K");
 }
 
@@ -671,16 +753,9 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
     int cols = L->cols, rows = L->rows;
     wprint(ESC "[?25l");
 
-    // タイトルバー
-    move_xy(1, 1);
     char right[64];
     snprintf(right, sizeof(right), "%d connection%s ", g_conn_count, g_conn_count == 1 ? "" : "s");
-    const char *left = " sshftp  -  SSH Connection Manager";
-    int lw = (int)strlen(left), rw = (int)strlen(right);
-    wprint(C_BAR);
-    if (lw + rw <= cols) { wprint(left); wprint_w("", cols - lw - rw); wprint(right); }
-    else wprint_w(left, cols);
-    wprint(RESET ESC "[K");
+    draw_title_bar(cols, " sshftp  -  SSH Connection Manager", right);
 
     // 列見出し
     move_xy(2, 1);
@@ -689,7 +764,7 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
     wprint_w("Host", L->hw); wprint("   Port  ");
     wprint_w("User", L->uw); wprint("  Auth");
     wprint(RESET ESC "[K");
-    move_xy(3, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+    draw_rule(3, cols);
 
     // 一覧
     for (int i = 0; i < L->visible; i++) {
@@ -712,7 +787,7 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
 
     // 詳細パネル
     if (L->detail) {
-        move_xy(rows - 6, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+        draw_rule(rows - 6, cols);
         if (g_conn_count > 0 && sel >= 0 && sel < g_conn_count) {
             Connection *c = &g_conns[sel];
             char v[700];
@@ -735,7 +810,7 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
         }
     }
 
-    move_xy(rows - 1, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+    draw_rule(rows - 1, cols);
     move_xy(rows, 1);
     if (g_mgr_msg[0]) {  // 直前の操作の結果（次のキーで消える）
         wprint(g_mgr_msg_err ? C_ERR " " : C_OK " "); wprint_w(g_mgr_msg, cols - 2);
@@ -756,12 +831,8 @@ static void draw_manager(const MgrLayout *L, int sel, int scroll) {
 //   rows-3..-2 選択中の項目の説明（エラーは赤）
 //   rows-1     区切り線
 //   rows       ヘルプバー（クリック可）
-static int    utf8_next_lower(const char *s, unsigned *cp);
-static size_t utf8_prev(const char *s, size_t i);
-static int    utf8_put(unsigned cp, char *out);
-static size_t utf8_del_word(const char *s, size_t i);
-static int    confirm_dialog(int cols, int rows, const char *color,
-                             const char *title, const char **lines, int nlines);
+static int confirm_dialog(int cols, int rows, const char *color,
+                          const char *title, const char **lines, int nlines);
 
 enum { EF_NAME, EF_HOST, EF_PORT, EF_USER, EF_AUTH, EF_PASS, EF_KEY, EF_PHRASE, EF_KA,
        EF_SAVE, EF_CANCEL, EF_COUNT };
@@ -771,20 +842,23 @@ enum { EF_NAME, EF_HOST, EF_PORT, EF_USER, EF_AUTH, EF_PASS, EF_KEY, EF_PHRASE, 
 #define C_INPUT_F ESC "[0;97;48;5;24m"    // 入力欄（選択中）
 #define ED_LABEL_X 5
 #define ED_BOX_X   19
+#define ED_NUM_W   8                      // Port / Keepalive の入力欄の幅
 
 typedef struct {
-    Connection c;
-    char port[12], ka[12];
-    int  focus;          // EF_*
-    size_t cur;          // 入力欄のカーソル位置（バイト）
-    int  reveal;         // パスワード・パスフレーズを表示する
+    Connection c;          // 編集中のコピー（保存したときだけ書き戻す）
+    char port[12], ka[12]; // 数値の欄は文字列で編集する
+    int  focus;            // EF_*
+    size_t cur;            // 入力欄のカーソル位置（バイト）
+    int  reveal;           // パスワード・パスフレーズを表示する
     int  dirty;
-    char err[200];       // 説明欄に赤で出すエラー
-    int  row[EF_COUNT];  // 描画した行（0 = 非表示）
-    int  box_w;          // 入力欄の幅
-    int  start[EF_COUNT];// 入力欄の表示開始位置（表示文字列のバイト）
-    int  auth_x[2];      // Auth 行の "( ) Password" / "( ) Public key" の桁
+    char err[200];         // 説明欄に赤で出すエラー
+    // 以下は ed_draw が描いた位置（マウスの当たり判定に使う）
+    int  row[EF_COUNT];    // 項目の行（0 = 非表示）
+    int  box_w;            // 文字列の入力欄の幅
+    int  start[EF_COUNT];  // 入力欄の表示開始位置（表示文字列のバイト）
+    int  auth_x[2];        // Auth 行の "( ) Password" / "( ) Public key" の桁
     int  save_x, cancel_x, btn_row;
+    int  cur_x, cur_y;     // 端末のカーソルを置く位置（cur_y = 0 なら出さない）
 } EdState;
 
 static char *ed_buf(EdState *s, int f, size_t *size) {
@@ -802,6 +876,7 @@ static char *ed_buf(EdState *s, int f, size_t *size) {
 }
 static int ed_secret(int f)  { return f == EF_PASS || f == EF_PHRASE; }
 static int ed_numeric(int f) { return f == EF_PORT || f == EF_KA; }
+static int ed_box_w(EdState *s, int f) { return ed_numeric(f) ? ED_NUM_W : s->box_w; }
 static int ed_visible(EdState *s, int f) {
     if (f == EF_PASS) return s->c.auth_type == AUTH_PASSWORD;
     if (f == EF_KEY || f == EF_PHRASE) return s->c.auth_type == AUTH_PUBKEY;
@@ -816,6 +891,15 @@ static void ed_move(EdState *s, int d) {
     int f = s->focus;
     do { f = (f + d + EF_COUNT) % EF_COUNT; } while (!ed_visible(s, f));
     ed_focus(s, f);
+}
+static void ed_set_auth(EdState *s, int auth) {
+    if ((int)s->c.auth_type != auth) { s->c.auth_type = auth; s->dirty = 1; }
+}
+// 項目 f に移ってエラーを出す（ed_validate 用。常に 0）
+static int ed_fail(EdState *s, int f, const char *msg) {
+    ed_focus(s, f);
+    safe_copy(s->err, sizeof(s->err), msg);
+    return 0;
 }
 
 static const char *ed_hint(EdState *s) {
@@ -840,9 +924,10 @@ static void ed_disp(EdState *s, int f, char *out, size_t outsz, size_t *dcur) {
     if (ed_secret(f) && !s->reveal) {
         size_t n = 0, cn = 0;
         for (size_t i = 0; b[i] && n < outsz - 1; ) {
-            unsigned cp; int nb = utf8_next_lower(b + i, &cp);
+            unsigned cp;
             if (i < s->cur) cn++;
-            out[n++] = '*'; i += nb;
+            out[n++] = '*';
+            i += utf8_next(b + i, &cp);
         }
         out[n] = '\0';
         *dcur = (f == s->focus) ? cn : n;
@@ -857,48 +942,48 @@ static size_t ed_disp_to_buf(EdState *s, int f, size_t d) {
     size_t sz; const char *b = ed_buf(s, f, &sz);
     if (!(ed_secret(f) && !s->reveal)) return d;
     size_t i = 0;
-    for (size_t k = 0; k < d && b[i]; k++) { unsigned cp; i += utf8_next_lower(b + i, &cp); }
+    for (size_t k = 0; k < d && b[i]; k++) { unsigned cp; i += utf8_next(b + i, &cp); }
     return i;
 }
 
-static int u8_width_n(const char *s, size_t n) {
-    int w = 0;
-    for (size_t i = 0; i < n && s[i]; ) {
-        unsigned cp; int nb = utf8_next_lower(s + i, &cp);
-        w += utf8_display_width(cp); i += nb;
-    }
-    return w;
-}
-
-// 入力欄 1 つ（カーソルが常に見えるよう横にずらす）。戻り値はカーソルの桁（選択中のとき）
-static int ed_draw_box(EdState *s, int f, int y, int x, int w) {
+// 入力欄 1 つ。選択中の欄はカーソルが常に見えるよう横にずらし、カーソルの位置を覚える
+static void ed_draw_box(EdState *s, int f, int y) {
     char disp[1600]; size_t dcur;
     ed_disp(s, f, disp, sizeof(disp), &dcur);
-    int iw = w - 2;               // 左右 1 桁ずつ余白
+    int focused = (f == s->focus);
+    int iw = ed_box_w(s, f) - 2;   // 左右 1 桁ずつ余白
     if (iw < 1) iw = 1;
-    size_t st = f == s->focus ? (size_t)s->start[f] : 0;   // 選択中でない欄は先頭から見せる
+    size_t st = focused ? (size_t)s->start[f] : 0;   // 選択中でない欄は先頭から見せる
     if (st > dcur) st = dcur;
-    while (f == s->focus && u8_width_n(disp + st, dcur - st) > iw - 1) {  // カーソルが右端より先 → 開始を進める
-        unsigned cp; st += utf8_next_lower(disp + st, &cp);
+    while (focused && utf8_width_n(disp + st, dcur - st) > iw - 1) {  // カーソルが右端より先 → 開始を進める
+        unsigned cp; st += utf8_next(disp + st, &cp);
     }
     s->start[f] = (int)st;
-    move_xy(y, x);
-    wprint(f == s->focus ? C_INPUT_F : C_INPUT);
+    move_xy(y, ED_BOX_X);
+    wprint(focused ? C_INPUT_F : C_INPUT);
     wprint(" ");
     wprint_w(disp + st, iw);
     wprint(" " RESET);
-    return x + 1 + u8_width_n(disp + st, dcur - st);
+    if (focused) { s->cur_x = ED_BOX_X + 1 + utf8_width_n(disp + st, dcur - st); s->cur_y = y; }
 }
 
+static void ed_blank(int y) { move_xy(y, 1); wprint(ESC "[K"); }
+
+// 行を消してラベル（選択中は "> " 付きのシアン）を出す
 static void ed_label(EdState *s, int f, int y, const char *label) {
     s->row[f] = y;
-    move_xy(y, 1); wprint(ESC "[K");
+    ed_blank(y);
     move_xy(y, 3);
-    if (f == s->focus) wprint(C_TITLE ">" RESET); else wprint(" ");
+    if (f == s->focus) wprint(C_TITLE "> ");
     move_xy(y, ED_LABEL_X);
-    wprint(f == s->focus ? C_TITLE : "");
     wprint(label);
     wprint(RESET);
+}
+
+// ラベル + 入力欄の 1 行
+static void ed_field(EdState *s, int f, int y, const char *label) {
+    ed_label(s, f, y, label);
+    ed_draw_box(s, f, y);
 }
 
 static void ed_draw(EdState *s, int is_new) {
@@ -908,86 +993,57 @@ static void ed_draw(EdState *s, int is_new) {
     if (bw < 12) bw = cols - ED_BOX_X - 1;
     if (bw < 4) bw = 4;
     s->box_w = bw;
-    for (int f = 0; f < EF_COUNT; f++) s->row[f] = 0;
-    int cur_x = 0, cur_y = 0;
+    memset(s->row, 0, sizeof(s->row));
+    s->cur_x = s->cur_y = 0;
 
     out_begin();
     wprint(ESC "[?25l");
-    // タイトルバー
-    char left[200];
-    if (is_new) safe_copy(left, sizeof(left), " sshftp  -  New Connection");
-    else snprintf(left, sizeof(left), " sshftp  -  Edit Connection%s%.100s",
+    char title[200];
+    if (is_new) safe_copy(title, sizeof(title), " sshftp  -  New Connection");
+    else snprintf(title, sizeof(title), " sshftp  -  Edit Connection%s%.100s",
                   s->c.name[0] ? ": " : "", s->c.name);
-    const char *right = s->dirty ? "modified " : "";
-    int lw = utf8_str_width(left), rw = (int)strlen(right);
-    move_xy(1, 1);
-    wprint(C_BAR);
-    if (lw + rw <= cols) { wprint(left); wprint_w("", cols - lw - rw); wprint(right); }
-    else wprint_w(left, cols);
-    wprint(RESET ESC "[K");
-    move_xy(2, 1); wprint(ESC "[K");
+    draw_title_bar(cols, title, s->dirty ? "modified " : "");
+    ed_blank(2);
 
-    static const struct { int f; const char *label; } text_fields[] = {
-        {EF_NAME, "Name"}, {EF_HOST, "Host / IP"}, {EF_PORT, "Port"}, {EF_USER, "User"},
-    };
     int y = 3;
-    for (int i = 0; i < 4; i++, y++) {
-        int f = text_fields[i].f;
-        ed_label(s, f, y, text_fields[i].label);
-        int w = ed_numeric(f) ? 8 : bw;
-        int cx = ed_draw_box(s, f, y, ED_BOX_X, w);
-        if (f == s->focus) { cur_x = cx; cur_y = y; }
-        if (f == EF_PORT) { wprint(C_DIM "  1-65535" RESET); }
-    }
-    move_xy(y++, 1); wprint(ESC "[K");
+    ed_field(s, EF_NAME, y++, "Name");
+    ed_field(s, EF_HOST, y++, "Host / IP");
+    ed_field(s, EF_PORT, y++, "Port");
+    wprint(C_DIM "  1-65535" RESET);
+    ed_field(s, EF_USER, y++, "User");
+    ed_blank(y++);
 
     // 認証方式（ラジオボタン）
-    ed_label(s, EF_AUTH, y, "Auth");
-    move_xy(y, ED_BOX_X);
     int pw = s->c.auth_type == AUTH_PASSWORD;
+    const char *on = s->focus == EF_AUTH ? C_SEL : C_OK;
+    ed_label(s, EF_AUTH, y, "Auth");
     s->auth_x[0] = ED_BOX_X;
     s->auth_x[1] = ED_BOX_X + 17;
-    const char *on = s->focus == EF_AUTH ? C_SEL : C_OK;
-    wprint(pw ? on : ""); wprint(pw ? "(*) Password" : "( ) Password"); wprint(RESET);
-    wprint("     ");
-    wprint(!pw ? on : ""); wprint(!pw ? "(*) Public key" : "( ) Public key"); wprint(RESET);
+    move_xy(y, s->auth_x[0]); wprint(pw ? on : "");  wprint(pw ? "(*) Password" : "( ) Password");    wprint(RESET);
+    move_xy(y, s->auth_x[1]); wprint(!pw ? on : ""); wprint(!pw ? "(*) Public key" : "( ) Public key"); wprint(RESET);
     y++;
 
     if (pw) {
-        ed_label(s, EF_PASS, y, "Password");
-        int cx = ed_draw_box(s, EF_PASS, y, ED_BOX_X, bw);
-        if (s->focus == EF_PASS) { cur_x = cx; cur_y = y; }
-        wprint(C_DIM); wprint(s->c.pass[0] ? "" : "  empty = ask at login"); wprint(RESET);
-        y++;
-        move_xy(y++, 1); wprint(ESC "[K");
+        ed_field(s, EF_PASS, y++, "Password");
+        if (!s->c.pass[0]) wprint(C_DIM "  empty = ask at login" RESET);
+        ed_blank(y++);   // 公開鍵（2 行）のときと高さを揃える
     } else {
-        ed_label(s, EF_KEY, y, "Key file");
-        int cx = ed_draw_box(s, EF_KEY, y, ED_BOX_X, bw);
-        if (s->focus == EF_KEY) { cur_x = cx; cur_y = y; }
-        if (s->c.keyfile[0] && GetFileAttributesA(s->c.keyfile) == INVALID_FILE_ATTRIBUTES)
-            wprint(C_ERR "  not found" RESET);
-        else if (s->c.keyfile[0]) wprint(C_OK "  found" RESET);
-        y++;
-        ed_label(s, EF_PHRASE, y, "Passphrase");
-        cx = ed_draw_box(s, EF_PHRASE, y, ED_BOX_X, bw);
-        if (s->focus == EF_PHRASE) { cur_x = cx; cur_y = y; }
-        y++;
+        ed_field(s, EF_KEY, y++, "Key file");
+        if (s->c.keyfile[0])
+            wprint(GetFileAttributesA(s->c.keyfile) == INVALID_FILE_ATTRIBUTES
+                   ? C_ERR "  not found" RESET : C_OK "  found" RESET);
+        ed_field(s, EF_PHRASE, y++, "Passphrase");
     }
-    move_xy(y++, 1); wprint(ESC "[K");
+    ed_blank(y++);
 
-    ed_label(s, EF_KA, y, "Keepalive");
-    {
-        int cx = ed_draw_box(s, EF_KA, y, ED_BOX_X, 8);
-        if (s->focus == EF_KA) { cur_x = cx; cur_y = y; }
-        wprint(C_DIM "  sec  (0 = off)" RESET);
-    }
-    y++;
-    move_xy(y++, 1); wprint(ESC "[K");
+    ed_field(s, EF_KA, y++, "Keepalive");
+    wprint(C_DIM "  sec  (0 = off)" RESET);
+    ed_blank(y++);
 
     // ボタン
-    s->btn_row = y; s->row[EF_SAVE] = s->row[EF_CANCEL] = y;
+    s->btn_row = s->row[EF_SAVE] = s->row[EF_CANCEL] = y;
     s->save_x = ED_BOX_X; s->cancel_x = ED_BOX_X + 12;
-    move_xy(y, 1); wprint(ESC "[K");
+    ed_blank(y);
     move_xy(y, s->save_x);
     wprint(s->focus == EF_SAVE ? C_SEL "[ Save ]" RESET : C_OK "[ Save ]" RESET);
     move_xy(y, s->cancel_x);
@@ -997,50 +1053,77 @@ static void ed_draw(EdState *s, int is_new) {
     // 空き行を消す → 説明欄 → ヘルプバー
     int hint_top = rows - 4;
     if (hint_top <= y) hint_top = y + 1;
-    for (int r = y; r < hint_top; r++) { move_xy(r, 1); wprint(ESC "[K"); }
-    move_xy(hint_top, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
-    move_xy(hint_top + 1, 1); wprint(ESC "[K");
+    for (int r = y; r < hint_top; r++) ed_blank(r);
+    draw_rule(hint_top, cols);
+    ed_blank(hint_top + 1);
     move_xy(hint_top + 1, 3);
     if (s->err[0]) { wprint(C_ERR); wprint_w(s->err, cols - 4); }
     else           { wprint_w(ed_hint(s), cols - 4); }
     wprint(RESET);
-    move_xy(hint_top + 2, 1); wprint(ESC "[K");
-    move_xy(rows - 1, 1); wprint(C_DIM); draw_hline(cols); wprint(RESET);
+    ed_blank(hint_top + 2);
+    draw_rule(rows - 1, cols);
     move_xy(rows, 1);
     wprint(C_HELP); wprint_w(ED_HELP, cols - 1); wprint(RESET ESC "[K");
 
-    if (cur_y) { move_xy(cur_y, cur_x); wprint(ESC "[?25h"); }
+    if (s->cur_y) { move_xy(s->cur_y, s->cur_x); wprint(ESC "[?25h"); }
     out_end();
 }
 
 // 入力内容を確かめる。問題があればその項目に移ってエラーを出し 0
 static int ed_validate(EdState *s) {
-    static const int all[] = { EF_NAME, EF_HOST, EF_USER, EF_PASS, EF_KEY, EF_PHRASE };
-    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
-        size_t sz; const char *b = ed_buf(s, all[i], &sz);
-        if (ed_visible(s, all[i]) && strchr(b, '"')) {
-            ed_focus(s, all[i]);
-            safe_copy(s->err, sizeof(s->err), "A value cannot contain \" (double quote).");
-            return 0;
-        }
+    static const int text[] = { EF_NAME, EF_HOST, EF_USER, EF_PASS, EF_KEY, EF_PHRASE };
+    for (size_t i = 0; i < sizeof(text) / sizeof(text[0]); i++) {
+        size_t sz; const char *b = ed_buf(s, text[i], &sz);
+        if (ed_visible(s, text[i]) && strchr(b, '"'))   // connections.json が壊れるため
+            return ed_fail(s, text[i], "A value cannot contain \" (double quote).");
     }
-    if (!s->c.host[0]) { ed_focus(s, EF_HOST); safe_copy(s->err, sizeof(s->err), "Host is required."); return 0; }
-    if (!s->c.user[0]) { ed_focus(s, EF_USER); safe_copy(s->err, sizeof(s->err), "User is required."); return 0; }
+    if (!s->c.host[0]) return ed_fail(s, EF_HOST, "Host is required.");
+    if (!s->c.user[0]) return ed_fail(s, EF_USER, "User is required.");
     int port = atoi(s->port);
-    if (port < 1 || port > 65535) {
-        ed_focus(s, EF_PORT); safe_copy(s->err, sizeof(s->err), "Port must be 1-65535."); return 0;
-    }
-    if (s->c.auth_type == AUTH_PUBKEY && !s->c.keyfile[0]) {
-        ed_focus(s, EF_KEY); safe_copy(s->err, sizeof(s->err), "Key file is required for public key auth."); return 0;
-    }
+    if (port < 1 || port > 65535) return ed_fail(s, EF_PORT, "Port must be 1-65535.");
+    if (s->c.auth_type == AUTH_PUBKEY && !s->c.keyfile[0])
+        return ed_fail(s, EF_KEY, "Key file is required for public key auth.");
     return 1;
+}
+
+// 左クリック (mx, my)。項目・認証方式・ボタン・ヘルプバーの項目を選ぶ。押したことになるキーを返す（なければ 0）
+static int ed_click(EdState *s, int mx, int my, int rows) {
+    static const HelpKey help_map[] = {
+        {"Ctrl-S", CTRL('s')}, {"ESC", KEY_ESC}, {"^R", CTRL('r')}, {"^U", CTRL('u')}, {"Enter", KEY_ENTER},
+    };
+    if (my == rows) return help_key_at(ED_HELP, help_map, (int)(sizeof(help_map) / sizeof(help_map[0])), mx);
+    if (my == s->btn_row) {
+        if (mx >= s->save_x   && mx < s->save_x + 8)    { ed_focus(s, EF_SAVE);   return KEY_ENTER; }
+        if (mx >= s->cancel_x && mx < s->cancel_x + 10) { ed_focus(s, EF_CANCEL); return KEY_ENTER; }
+        return 0;
+    }
+    for (int f = 0; f < EF_SAVE; f++) {
+        if (s->row[f] != my) continue;
+        ed_focus(s, f);
+        if (f == EF_AUTH) {
+            if (mx >= s->auth_x[0] && mx < s->auth_x[0] + 12) ed_set_auth(s, AUTH_PASSWORD);
+            if (mx >= s->auth_x[1] && mx < s->auth_x[1] + 14) ed_set_auth(s, AUTH_PUBKEY);
+        } else if (mx > ED_BOX_X && mx < ED_BOX_X + ed_box_w(s, f)) {
+            // クリックした位置にカーソル（表示文字列を桁で数え、元の文字列の位置に直す）
+            char disp[1600]; size_t dcur;
+            ed_disp(s, f, disp, sizeof(disp), &dcur);
+            size_t i = (size_t)s->start[f];
+            int col = ED_BOX_X + 1;
+            while (disp[i]) {
+                unsigned cp; int nb = utf8_next(disp + i, &cp);
+                int cw = utf8_display_width(cp);
+                if (col + cw > mx) break;
+                col += cw; i += nb;
+            }
+            s->cur = ed_disp_to_buf(s, f, i);
+        }
+        break;
+    }
+    return 0;
 }
 
 // フォームで c を編集する。保存したら 1（c を書き換える）、取り消したら 0（c はそのまま）
 static int edit_connection(Connection *c, int is_new) {
-    static const HelpKey help_map[] = {
-        {"Ctrl-S", 19}, {"ESC", KEY_ESC}, {"^R", 18}, {"^U", 21}, {"Enter", KEY_ENTER},
-    };
     static EdState s;
     memset(&s, 0, sizeof(s));
     s.c = *c;
@@ -1051,64 +1134,24 @@ static int edit_connection(Connection *c, int is_new) {
     wprint(CLEAR);
     int result = 0, pending = 0;
     while (1) {
-        // 確認ダイアログなどの後でもマウスとリサイズ通知を受ける
-        SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
-                              ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
+        mouse_input_mode();   // 確認ダイアログなどの後でもマウスとリサイズ通知を受ける
         ed_draw(&s, is_new);
         int key = pending ? pending : read_key();
         pending = 0;
-        if (key != KEY_RESIZE && key != KEY_MOUSE) s.err[0] = '\0';
-        size_t sz;
-        char *b = ed_buf(&s, s.focus, &sz);
-        size_t len = b ? strlen(b) : 0;
-
         if (key == KEY_MOUSE) {
-            int mx = g_mouse.x, my = g_mouse.y, rows;
-            get_console_size(NULL, &rows);
-            if (g_mouse.button != 1) continue;
-            if (my == rows) {
-                pending = help_key_at(ED_HELP, help_map, (int)(sizeof(help_map) / sizeof(help_map[0])), mx);
-                continue;
-            }
-            if (my == s.btn_row) {
-                if (mx >= s.save_x && mx < s.save_x + 8)       { ed_focus(&s, EF_SAVE);   pending = KEY_ENTER; }
-                if (mx >= s.cancel_x && mx < s.cancel_x + 10)  { ed_focus(&s, EF_CANCEL); pending = KEY_ENTER; }
-                continue;
-            }
-            for (int f = 0; f < EF_SAVE; f++) {
-                if (!s.row[f] || s.row[f] != my) continue;
-                if (f == EF_AUTH) {
-                    ed_focus(&s, EF_AUTH);
-                    int want = -1;
-                    if (mx >= s.auth_x[0] && mx < s.auth_x[0] + 12) want = AUTH_PASSWORD;
-                    if (mx >= s.auth_x[1] && mx < s.auth_x[1] + 14) want = AUTH_PUBKEY;
-                    if (want >= 0 && (int)s.c.auth_type != want) { s.c.auth_type = want; s.dirty = 1; }
-                    break;
-                }
-                ed_focus(&s, f);
-                int w = ed_numeric(f) ? 8 : s.box_w;
-                if (mx >= ED_BOX_X + 1 && mx < ED_BOX_X + w) {   // クリックした位置にカーソル
-                    char disp[1600]; size_t dcur;
-                    ed_disp(&s, f, disp, sizeof(disp), &dcur);
-                    size_t i = (size_t)s.start[f]; int col = ED_BOX_X + 1;
-                    while (disp[i]) {
-                        unsigned cp; int nb = utf8_next_lower(disp + i, &cp);
-                        int cw = utf8_display_width(cp);
-                        if (col + cw > mx) break;
-                        col += cw; i += nb;
-                    }
-                    s.cur = ed_disp_to_buf(&s, f, i);
-                }
-                break;
-            }
+            int rows; get_console_size(NULL, &rows);
+            if (g_mouse.button == 1) pending = ed_click(&s, g_mouse.x, g_mouse.y, rows);
             continue;
         }
-
         if (key == KEY_RESIZE) { wprint(CLEAR); continue; }
-        if (key == 19) {                                   // Ctrl-S
+        s.err[0] = '\0';
+
+        // 保存・取り消し
+        if (key == CTRL('s') || (key == KEY_ENTER && s.focus == EF_SAVE)) {
             if (ed_validate(&s)) { result = 1; break; }
             continue;
         }
+        if (key == KEY_ENTER && s.focus == EF_CANCEL) key = KEY_ESC;
         if (key == KEY_ESC || key == 0) {
             if (s.dirty) {
                 int cols, rows; get_console_size(&cols, &rows);
@@ -1119,23 +1162,17 @@ static int edit_connection(Connection *c, int is_new) {
             }
             break;
         }
-        if (key == 18) { s.reveal = !s.reveal; continue; }  // Ctrl-R
-        if (key == KEY_TAB || key == KEY_DOWN) { ed_move(&s, +1); continue; }
+
+        // 項目の移動
+        if (key == CTRL('r')) { s.reveal = !s.reveal; continue; }
+        if (key == KEY_TAB || key == KEY_DOWN || key == KEY_ENTER) { ed_move(&s, +1); continue; }
         if (key == KEY_UP) { ed_move(&s, -1); continue; }
-        if (key == KEY_ENTER) {
-            if (s.focus == EF_SAVE)   { if (ed_validate(&s)) { result = 1; break; } continue; }
-            if (s.focus == EF_CANCEL) { pending = KEY_ESC; continue; }
-            ed_move(&s, +1);
-            continue;
-        }
 
         if (s.focus == EF_AUTH) {
-            int want = -1;
             if (key == ' ' || key == KEY_LEFT || key == KEY_RIGHT)
-                want = s.c.auth_type == AUTH_PASSWORD ? AUTH_PUBKEY : AUTH_PASSWORD;
-            else if (key == 'p' || key == 'P') want = AUTH_PASSWORD;
-            else if (key == 'k' || key == 'K') want = AUTH_PUBKEY;
-            if (want >= 0 && (int)s.c.auth_type != want) { s.c.auth_type = want; s.dirty = 1; }
+                ed_set_auth(&s, s.c.auth_type == AUTH_PASSWORD ? AUTH_PUBKEY : AUTH_PASSWORD);
+            else if (key == 'p' || key == 'P') ed_set_auth(&s, AUTH_PASSWORD);
+            else if (key == 'k' || key == 'K') ed_set_auth(&s, AUTH_PUBKEY);
             continue;
         }
         if (s.focus == EF_SAVE || s.focus == EF_CANCEL) {
@@ -1143,56 +1180,21 @@ static int edit_connection(Connection *c, int is_new) {
             continue;
         }
 
-        // 入力欄の編集
-        switch (key) {
-        case KEY_LEFT:  if (s.cur > 0) s.cur = utf8_prev(b, s.cur); continue;
-        case KEY_RIGHT: if (s.cur < len) { unsigned cp; s.cur += utf8_next_lower(b + s.cur, &cp); } continue;
-        case KEY_HOME:  s.cur = 0; continue;
-        case KEY_END:   s.cur = len; continue;
-        case 8:                                            // Backspace
-            if (s.cur > 0) {
-                size_t p = utf8_prev(b, s.cur);
-                memmove(b + p, b + s.cur, len - s.cur + 1);
-                s.cur = p; s.dirty = 1;
-            }
-            continue;
-        case KEY_DEL:
-            if (s.cur < len) {
-                unsigned cp; int nb = utf8_next_lower(b + s.cur, &cp);
-                memmove(b + s.cur, b + s.cur + nb, len - s.cur - nb + 1);
-                s.dirty = 1;
-            }
-            continue;
-        case 21:                                           // Ctrl-U: 全部消す
-            if (len) { b[0] = '\0'; s.cur = 0; s.dirty = 1; }
-            continue;
-        case 23: {                                         // Ctrl-W: カーソルの前の 1 語
-            size_t p = utf8_del_word(b, s.cur);
-            if (p < s.cur) { memmove(b + p, b + s.cur, len - s.cur + 1); s.cur = p; s.dirty = 1; }
+        // 入力欄の編集（Port / Keepalive は数字だけ）
+        if (ed_numeric(s.focus) && (key == KEY_WCHAR || (key >= 32 && key < 127 && !isdigit(key)))) {
+            safe_copy(s.err, sizeof(s.err), "Digits only.");
             continue;
         }
-        default: break;
-        }
-        char u[8]; int un = 0;
-        if (key == KEY_WCHAR && !ed_numeric(s.focus)) un = utf8_put(g_key_wch, u);
-        else if (key >= 32 && key < 127) {
-            if (ed_numeric(s.focus) && !(key >= '0' && key <= '9')) {
-                safe_copy(s.err, sizeof(s.err), "Digits only.");
-                continue;
-            }
-            u[0] = (char)key; un = 1;
-        }
-        if (!un) continue;
-        if (len + un >= sz) { safe_copy(s.err, sizeof(s.err), "Too long."); continue; }
-        memmove(b + s.cur + un, b + s.cur, len - s.cur + 1);
-        memcpy(b + s.cur, u, un);
-        s.cur += un; s.dirty = 1;
+        size_t sz; char *b = ed_buf(&s, s.focus, &sz);
+        int r = line_edit(b, sz, &s.cur, key);
+        if (r == LE_CHANGED) s.dirty = 1;
+        else if (r == LE_FULL) safe_copy(s.err, sizeof(s.err), "Too long.");
     }
     g_key_raw = 0;
     wprint(ESC "[?25l");
     if (!result) return 0;
 
-    // 保存: 数値を戻し、使わない認証方式の値は消す（従来どおり）
+    // 保存: 数値を戻し、使わない認証方式の値は消す
     s.c.port = atoi(s.port);
     s.c.keepalive = atoi(s.ka);
     if (!s.c.name[0]) safe_copy(s.c.name, sizeof(s.c.name), s.c.host);
@@ -1243,26 +1245,58 @@ static int mgr_clone(int idx) {
     return idx + 1;
 }
 
-static int confirm_dialog(int cols, int rows, const char *color,
-                          const char *title, const char **lines, int nlines);
-
-// マネージャー用の入力モード（マウス・リサイズ通知あり、簡易編集なし）。
-// read_console_line が行入力モードに切り替えるので、ループごとに設定し直す
-static void mgr_input_mode(void) {
-    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
-                          ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
+// i 番目と i + d 番目を入れ替える（Shift+↑↓ の並び替え）。入れ替えたら移った先の添字、できなければ i
+static int mgr_swap(int i, int d) {
+    int j = i + d;
+    if (i < 0 || i >= g_conn_count || j < 0 || j >= g_conn_count) return i;
+    Connection tmp = g_conns[i];
+    g_conns[i] = g_conns[j];
+    g_conns[j] = tmp;
+    save_connections();
+    return j;
 }
 
-static Connection *run_manager(void) {
+// マウス操作。*sel / *scroll を動かし、押したことになるキーを返す（なければ 0）
+static int mgr_mouse(const MgrLayout *L, int *sel, int *scroll) {
     static const HelpKey help_map[] = {
         {"Enter", KEY_ENTER}, {"n", 'n'}, {"e", 'e'}, {"c", 'c'}, {"d", 'd'}, {"q", 'q'},
     };
+    int my = g_mouse.y;
+    if (g_mouse.wheel) {
+        // ホイール: 選択行とビューを一緒に動かす（端で回り込まない）。
+        // 一覧が画面に収まるときは 1 行ずつ、収まらないときは 3 行ずつ。
+        // 選択行が見えるようにする調整は run_manager のループ先頭で行う
+        if (g_conn_count <= 0) return 0;
+        int step = g_conn_count > L->visible ? 3 : 1;
+        int maxs = g_conn_count - L->visible; if (maxs < 0) maxs = 0;
+        *sel    -= g_mouse.wheel * step;
+        *scroll -= g_mouse.wheel * step;
+        if (*sel < 0) *sel = 0;
+        if (*sel > g_conn_count - 1) *sel = g_conn_count - 1;
+        if (*scroll < 0) *scroll = 0;
+        if (*scroll > maxs) *scroll = maxs;
+        return 0;
+    }
+    if (my == L->rows)   // ヘルプバー
+        return g_mouse.button == 1
+            ? help_key_at(MGR_HELP, help_map, (int)(sizeof(help_map)/sizeof(help_map[0])), g_mouse.x) : 0;
+    if (my < MGR_LIST_TOP || my >= MGR_LIST_TOP + L->visible) return 0;
+    int idx = *scroll + my - MGR_LIST_TOP;
+    if (idx >= g_conn_count)   // 空き行のダブルクリックで新規追加
+        return (g_mouse.button == 1 && g_mouse.dbl) ? 'n' : 0;
+    *sel = idx;
+    if (g_mouse.button == 1 && g_mouse.dbl) return KEY_ENTER;   // ダブルクリックで接続
+    if (g_mouse.button == 2) return 'e';                         // 右クリックで編集
+    return 0;
+}
+
+static Connection *run_manager(void) {
     int sel = 0, scroll = 0, pending = 0;
     Connection *result = NULL;
     MgrLayout L;
     wprint(ESC "[?1049h" CLEAR);  // 代替スクリーン（終了時に元の画面へ戻す）
     while (1) {
-        mgr_input_mode();
+        mouse_input_mode();   // 編集画面などの後でも設定し直す
         mgr_layout(&L);
         if (sel >= g_conn_count) sel = g_conn_count - 1;
         if (sel < 0) sel = 0;
@@ -1275,39 +1309,7 @@ static Connection *run_manager(void) {
         int key = pending ? pending : read_key();
         pending = 0;
         if (key != KEY_RESIZE) g_mgr_msg[0] = '\0';
-        if (key == KEY_MOUSE) {
-            int my = g_mouse.y;
-            if (g_mouse.wheel) {
-                // ホイール: 選択行とビューを一緒に動かす（端で回り込まない）。
-                // 一覧が画面に収まるときは 1 行ずつ、収まらないときは 3 行ずつ
-                if (g_conn_count <= 0) continue;
-                int step = g_conn_count > L.visible ? 3 : 1;
-                int maxs = g_conn_count - L.visible; if (maxs < 0) maxs = 0;
-                sel    -= g_mouse.wheel * step;
-                scroll -= g_mouse.wheel * step;
-                if (sel < 0) sel = 0;
-                if (sel > g_conn_count - 1) sel = g_conn_count - 1;
-                if (scroll < 0) scroll = 0;
-                if (scroll > maxs) scroll = maxs;
-                continue;  // 選択行が見えるようにループ先頭で scroll を合わせ直す
-            }
-            if (my == L.rows) {  // ヘルプバー
-                if (g_mouse.button == 1) pending = help_key_at(MGR_HELP, help_map,
-                    (int)(sizeof(help_map)/sizeof(help_map[0])), g_mouse.x);
-                continue;
-            }
-            if (my >= MGR_LIST_TOP && my < MGR_LIST_TOP + L.visible) {
-                int idx = scroll + my - MGR_LIST_TOP;
-                if (idx < g_conn_count) {
-                    sel = idx;
-                    if (g_mouse.button == 1 && g_mouse.dbl) pending = KEY_ENTER;  // ダブルクリックで接続
-                    else if (g_mouse.button == 2) pending = 'e';                  // 右クリックで編集
-                } else if (g_mouse.button == 1 && g_mouse.dbl) {
-                    pending = 'n';  // 空き行のダブルクリックで新規追加
-                }
-            }
-            continue;
-        }
+        if (key == KEY_MOUSE) { pending = mgr_mouse(&L, &sel, &scroll); continue; }
         switch (key) {
         case KEY_UP: case 'k':
             if (g_conn_count > 0) sel = sel > 0 ? sel - 1 : g_conn_count - 1;
@@ -1319,20 +1321,8 @@ static Connection *run_manager(void) {
         case KEY_END:  sel = g_conn_count - 1; break;
         case KEY_PGUP: sel -= L.visible; break;
         case KEY_PGDN: sel += L.visible; if (sel >= g_conn_count) sel = g_conn_count - 1; break;
-        case KEY_SHIFT_UP:
-            if (sel > 0) {
-                Connection tmp = g_conns[sel];
-                g_conns[sel] = g_conns[sel-1]; g_conns[sel-1] = tmp;
-                sel--; save_connections();
-            }
-            break;
-        case KEY_SHIFT_DOWN:
-            if (sel < g_conn_count - 1) {
-                Connection tmp = g_conns[sel];
-                g_conns[sel] = g_conns[sel+1]; g_conns[sel+1] = tmp;
-                sel++; save_connections();
-            }
-            break;
+        case KEY_SHIFT_UP:   sel = mgr_swap(sel, -1); break;
+        case KEY_SHIFT_DOWN: sel = mgr_swap(sel, +1); break;
         case KEY_ENTER:
             if (g_conn_count > 0) { result = &g_conns[sel]; goto done; }
             break;
@@ -1365,12 +1355,18 @@ static Connection *run_manager(void) {
     }
 done:
     FlushConsoleInputBuffer(g_hIn);  // 残ったマウスイベントを次の画面に持ち込まない
-    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS);
+    plain_input_mode();
     wprint(ESC "[?25h" ESC "[?1049l");
     return result;
 }
 
 // ===== SFTP ファイラー ========================================
+#define PATHBUF 1600   // フルパス用のバッファの大きさ
+
+static LIBSSH2_SESSION *g_ses;    // ファイラーが使う接続（run_filer が設定する）
+static LIBSSH2_SFTP    *g_sftp;
+
+// 1.2K / 3.4M / 5.6G / 789B
 static void fmt_size(uint64_t sz, char *out, size_t n) {
     if      (sz >= (uint64_t)1 << 30) snprintf(out, n, "%.1fG", sz / (double)(1<<30));
     else if (sz >= (uint64_t)1 << 20) snprintf(out, n, "%.1fM", sz / (double)(1<<20));
@@ -1378,45 +1374,27 @@ static void fmt_size(uint64_t sz, char *out, size_t n) {
     else                              snprintf(out, n, "%lluB",  (unsigned long long)sz);
 }
 
-// ローカルペインの初期ディレクトリを決定
-// カレントディレクトリが Windows ディレクトリ配下（System32 等）の場合は
-// %USERPROFILE% にフォールバック（ショートカット・管理者 PowerShell 対策）
+// %USERPROFILE%（取れなければ C:\）
+static void get_user_home(char *out, size_t size) {
+    DWORD n = GetEnvironmentVariableA("USERPROFILE", out, (DWORD)size);
+    if (n == 0 || n >= size) safe_copy(out, size, "C:\\");
+}
+
+// ローカルペインの初期ディレクトリ: カレントディレクトリ。
+// 取れないときと Windows ディレクトリ配下（System32 等）のときは %USERPROFILE%
+// （ショートカット・管理者 PowerShell から起動すると System32 になるため）
 static void init_local_path(char *out, size_t size) {
     char cwd[MAX_PATH] = "", windir[MAX_PATH] = "";
     DWORD n = GetCurrentDirectoryA(sizeof(cwd), cwd);
     UINT w = GetWindowsDirectoryA(windir, sizeof(windir));
-    int bad = (n == 0 || n >= sizeof(cwd));
-    if (!bad && w > 0 && _strnicmp(cwd, windir, w) == 0)
-        bad = 1;  // C:\Windows 配下（System32 含む）
-    if (bad) {
-        n = GetEnvironmentVariableA("USERPROFILE", cwd, sizeof(cwd));
-        if (n == 0 || n >= sizeof(cwd)) safe_copy(cwd, sizeof(cwd), "C:\\");
-    }
-    safe_copy(out, size, cwd);
+    if (n == 0 || n >= sizeof(cwd) || (w > 0 && _strnicmp(cwd, windir, w) == 0))
+        get_user_home(out, size);
+    else
+        safe_copy(out, size, cwd);
 }
 
 // ===== ファジー検索（fd と同じ方式） ===========================
 #define FZ_MAX 512   // FilerEntry.name の大きさ（一致フラグはバイト単位）
-
-// UTF-8 を 1 文字読み、コードポイント（英字は小文字化）を *cp に入れてバイト数を返す。
-// 不正なバイトはそのバイト値で 1 バイト
-static int utf8_next_lower(const char *s, unsigned *cp) {
-    const unsigned char *p = (const unsigned char *)s;
-    unsigned c; int n;
-    if      (*p < 0x80)                { c = *p;        n = 1; }
-    else if (*p >= 0xC0 && *p < 0xE0)  { c = *p & 0x1F; n = 2; }
-    else if (*p >= 0xE0 && *p < 0xF0)  { c = *p & 0x0F; n = 3; }
-    else if (*p >= 0xF0 && *p < 0xF8)  { c = *p & 0x07; n = 4; }
-    else { *cp = *p; return 1; }
-    for (int i = 1; i < n; i++) {
-        if ((p[i] & 0xC0) != 0x80) { *cp = *p; return 1; }
-        c = (c << 6) | (p[i] & 0x3F);
-    }
-    if (c >= 'A' && c <= 'Z') c += 32;
-    else if (c >= 0xFF21 && c <= 0xFF3A) c += 32;  // 全角英大文字
-    *cp = c;
-    return n;
-}
 
 // 区切りの直後（単語の頭）か。先頭・記号の後・camelCase の大文字
 static int fz_word_start(const char *name, int off, int prev_off) {
@@ -1464,6 +1442,140 @@ static int fuzzy_score(const char *name, const char *query, unsigned char *match
     return best;
 }
 
+// ===== パス ===================================================
+// dir にパス区切りで name をつないだものを out に入れる
+static void path_join(int remote, const char *dir, const char *name, char *out, size_t sz) {
+    size_t l = strlen(dir);
+    char sep = remote ? '/' : '\\';
+    if (!remote && l == 0) snprintf(out, sz, "%s\\", name);              // ドライブ一覧 → "C:\"
+    else if (l && dir[l-1] == sep) snprintf(out, sz, "%s%s", dir, name);
+    else snprintf(out, sz, "%s%c%s", dir, sep, name);
+}
+
+// path の親フォルダを parent に、path の最後の要素（親から見た名前）を name に入れる。
+// 親がなければ 0（リモートの "/"・ローカルのドライブ一覧 ""）。
+// ローカルのドライブルート "C:\" の親はドライブ一覧 ""（name は "C:"）
+static int path_parent(int remote, const char *path, char *parent, size_t psz, char *name, size_t nsz) {
+    char tmp[1024];
+    safe_copy(tmp, sizeof(tmp), path);
+    if (remote) {
+        char *last = strrchr(tmp, '/');
+        if (strcmp(tmp, "/") == 0 || !last) return 0;
+        safe_copy(name, nsz, last + 1);
+        if (last == tmp) last[1] = '\0';   // "/home" → "/"
+        else *last = '\0';
+        safe_copy(parent, psz, tmp);
+        return 1;
+    }
+    if (!tmp[0]) return 0;
+    size_t l = strlen(tmp);
+    if (l > 3 && tmp[l-1] == '\\') tmp[--l] = '\0';
+    if (l <= 3 && tmp[1] == ':') {          // "C:\" → ドライブ一覧
+        snprintf(name, nsz, "%c:", tmp[0]);
+        parent[0] = '\0';
+        return 1;
+    }
+    char *last = strrchr(tmp, '\\');
+    safe_copy(name, nsz, last ? last + 1 : "");
+    if (last) *last = '\0'; else tmp[0] = '\0';
+    if (strlen(tmp) == 2 && tmp[1] == ':') strcat(tmp, "\\");   // "C:" → "C:\"
+    safe_copy(parent, psz, tmp);
+    return 1;
+}
+
+// ===== SFTP の呼び出し ========================================
+// セッションは非ブロッキングなので、EAGAIN の間は待って呼び直す（SSH_RETRY と同じ考え方）
+static int ssh_again(void) { return libssh2_session_last_errno(g_ses) == LIBSSH2_ERROR_EAGAIN; }
+
+static LIBSSH2_SFTP_HANDLE *r_open(const char *path, unsigned long flags, long mode) {
+    LIBSSH2_SFTP_HANDLE *h;
+    while (!(h = libssh2_sftp_open(g_sftp, path, flags, mode)) && ssh_again()) Sleep(10);
+    return h;
+}
+static LIBSSH2_SFTP_HANDLE *r_opendir(const char *path) {
+    LIBSSH2_SFTP_HANDLE *h;
+    while (!(h = libssh2_sftp_opendir(g_sftp, path)) && ssh_again()) Sleep(10);
+    return h;
+}
+// ファイル・フォルダのハンドルを閉じる（EAGAIN のまま放ると閉じられずに残る）
+static void r_close(LIBSSH2_SFTP_HANDLE *h) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_close_handle(h));
+}
+static int r_stat(const char *path, LIBSSH2_SFTP_ATTRIBUTES *at) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_stat(g_sftp, path, at)); return rc;
+}
+static int r_unlink(const char *path) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_unlink(g_sftp, path)); return rc;
+}
+static int r_mkdir(const char *path) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_mkdir(g_sftp, path, SFTP_DIR_MODE)); return rc;
+}
+static int r_rmdir(const char *path) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_rmdir(g_sftp, path)); return rc;
+}
+static int r_rename(const char *src, const char *dst) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_rename(g_sftp, src, dst)); return rc;
+}
+static int r_realpath(const char *in, char *out, size_t sz) {
+    int rc; SSH_RETRY(rc, libssh2_sftp_realpath(g_sftp, in, out, (unsigned)sz - 1));
+    if (rc <= 0) return -1;
+    out[rc < (int)sz ? rc : (int)sz - 1] = '\0';
+    return 0;
+}
+
+// ===== フォルダの中身を 1 件ずつ読む（ローカル・リモート共通） ======
+// dir_open → while (dir_next) {...} → dir_close。"." と ".." は返さない
+typedef struct {
+    int    remote;
+    char   name[512];
+    int    is_dir;                  // フォルダ（ローカルはジャンクション等のリンクも含む。リモートのリンクは含まない）
+    // ローカル
+    HANDLE fh;
+    WIN32_FIND_DATAA fd;            // その項目の情報
+    int    unread;                  // fd に FindFirstFile の 1 件目が残っている
+    // リモート
+    LIBSSH2_SFTP_HANDLE *rh;
+    LIBSSH2_SFTP_ATTRIBUTES attrs;  // その項目の属性（リンクは辿らない）
+} DirIter;
+
+static int dir_open(DirIter *d, int remote, const char *path) {
+    memset(d, 0, sizeof(*d));
+    d->remote = remote;
+    d->fh = INVALID_HANDLE_VALUE;
+    if (remote) return (d->rh = r_opendir(path)) != NULL ? 0 : -1;
+    char pat[PATHBUF];
+    path_join(0, path, "*", pat, sizeof(pat));
+    d->fh = FindFirstFileA(pat, &d->fd);
+    if (d->fh == INVALID_HANDLE_VALUE) return -1;
+    d->unread = 1;
+    return 0;
+}
+
+static int dir_next(DirIter *d) {
+    while (1) {
+        if (d->remote) {
+            int rc;
+            SSH_RETRY(rc, libssh2_sftp_readdir(d->rh, d->name, sizeof(d->name), &d->attrs));
+            if (rc <= 0) return 0;
+            d->is_dir = (d->attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+                        LIBSSH2_SFTP_S_ISDIR(d->attrs.permissions);
+        } else {
+            if (!d->unread && !FindNextFileA(d->fh, &d->fd)) return 0;
+            d->unread = 0;
+            safe_copy(d->name, sizeof(d->name), d->fd.cFileName);
+            d->is_dir = (d->fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        }
+        if (strcmp(d->name, ".") != 0 && strcmp(d->name, "..") != 0) return 1;
+    }
+}
+
+static void dir_close(DirIter *d) {
+    if (d->rh) r_close(d->rh);
+    if (d->fh != INVALID_HANDLE_VALUE) FindClose(d->fh);
+    d->rh = NULL;
+    d->fh = INVALID_HANDLE_VALUE;
+}
+
 // ===== ディレクトリ一覧 =======================================
 static int entry_is_parent(const FilerEntry *e) { return strcmp(e->name, "..") == 0; }
 
@@ -1495,11 +1607,17 @@ static void fmt_unix_time(int64_t t, char *out, size_t sz) {
     else    safe_copy(out, sz, "-");
 }
 
-static FilerEntry *list_add(FilerPane *p) {
+// all[] に 1 件追加して返す（いっぱいなら NULL）
+static FilerEntry *list_add(FilerPane *p, const char *name) {
     if (p->nall >= FILER_MAX) return NULL;
     FilerEntry *e = &p->all[p->nall++];
     memset(e, 0, sizeof(*e));
+    safe_copy(e->name, sizeof(e->name), name);
     return e;
+}
+static void list_add_dir(FilerPane *p, const char *name) {
+    FilerEntry *e = list_add(p, name);
+    if (e) e->is_dir = 1;
 }
 
 // ローカルを p->all に読む。パスが "" ならドライブ一覧（My Computer）
@@ -1508,33 +1626,25 @@ static int list_local(FilerPane *p) {
     if (p->path[0] == '\0') {
         DWORD mask = GetLogicalDrives();
         for (int d = 0; d < 26; d++) {
-            if (!(mask & (1u << d))) continue;
-            FilerEntry *e = list_add(p); if (!e) break;
-            snprintf(e->name, sizeof(e->name), "%c:", 'A' + d);
-            e->is_dir = 1;
+            char name[4] = { (char)('A' + d), ':', '\0' };
+            if (mask & (1u << d)) list_add_dir(p, name);
         }
         return 0;
     }
-    // ".." を必ず追加（ドライブルートは FindFirstFile が返さないため）
-    { FilerEntry *e = list_add(p); safe_copy(e->name, sizeof(e->name), ".."); e->is_dir = 1; }
-
-    char search[1200];
-    size_t l = strlen(p->path);
-    snprintf(search, sizeof(search), "%s%s*", p->path, (l && p->path[l-1] == '\\') ? "" : "\\");
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(search, &fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        FilerEntry *e = list_add(p); if (!e) break;
-        DWORD a = fd.dwFileAttributes;
-        safe_copy(e->name, sizeof(e->name), fd.cFileName);
-        e->is_dir    = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    list_add_dir(p, "..");   // 必ず追加（ドライブルートでは FindFirstFile が返さないため）
+    DirIter d;
+    if (dir_open(&d, 0, p->path) < 0) return -1;
+    while (dir_next(&d)) {
+        FilerEntry *e = list_add(p, d.name); if (!e) break;
+        DWORD a = d.fd.dwFileAttributes;
+        e->is_dir    = d.is_dir;
         e->is_link   = (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        e->is_hidden = (a & FILE_ATTRIBUTE_HIDDEN) || fd.cFileName[0] == '.';
-        e->size      = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-        ULARGE_INTEGER ft; ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
-        ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        e->is_hidden = (a & FILE_ATTRIBUTE_HIDDEN) || d.name[0] == '.';
+        e->size      = ((uint64_t)d.fd.nFileSizeHigh << 32) | d.fd.nFileSizeLow;
+        // FILETIME（1601 年からの 100ns）→ UNIX 時刻
+        ULARGE_INTEGER ft;
+        ft.LowPart  = d.fd.ftLastWriteTime.dwLowDateTime;
+        ft.HighPart = d.fd.ftLastWriteTime.dwHighDateTime;
         e->mtime = ft.QuadPart > 116444736000000000ULL
                  ? (int64_t)((ft.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
         fmt_unix_time(e->mtime, e->date, sizeof(e->date));
@@ -1550,8 +1660,8 @@ static int list_local(FilerPane *p) {
                  (a & FILE_ATTRIBUTE_HIDDEN)   ? 'h' : '-',
                  (a & FILE_ATTRIBUTE_SYSTEM)   ? 's' : '-',
                  (a & FILE_ATTRIBUTE_ARCHIVE)  ? 'a' : '-');
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    }
+    dir_close(&d);
     return 0;
 }
 
@@ -1563,51 +1673,33 @@ static void fmt_sftp_mode(unsigned long perm, int is_link, char *out) {
 }
 
 // リモートを p->all に読む。シンボリックリンクはリンク先を stat してフォルダかどうか・属性を取る
-static int list_remote(FilerPane *p, LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
+static int list_remote(FilerPane *p) {
     p->nall = 0;
-    LIBSSH2_SFTP_HANDLE *dh;
-    while (!(dh = libssh2_sftp_opendir(sftp, p->path))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return -1;
-        Sleep(10);
-    }
-    int has_parent = 0;
-    char name[512]; LIBSSH2_SFTP_ATTRIBUTES attrs;
-    while (1) {
-        int rc;
-        while ((rc = libssh2_sftp_readdir(dh, name, sizeof(name), &attrs))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        if (rc <= 0) break;
-        if (strcmp(name, ".") == 0) continue;
-        if (strcmp(name, "..") == 0) { if (has_parent || strcmp(p->path, "/") == 0) continue; has_parent = 1; }
-        FilerEntry *e = list_add(p); if (!e) break;
-        safe_copy(e->name, sizeof(e->name), name);
-        e->is_hidden = name[0] == '.' && strcmp(name, "..") != 0;
-        unsigned long perm = (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ? attrs.permissions : 0;
+    DirIter d;
+    if (dir_open(&d, 1, p->path) < 0) return -1;
+    if (strcmp(p->path, "/") != 0) list_add_dir(p, "..");   // ルート以外では必ず置く
+    while (dir_next(&d)) {
+        FilerEntry *e = list_add(p, d.name); if (!e) break;
+        LIBSSH2_SFTP_ATTRIBUTES at = d.attrs;
+        unsigned long perm = (at.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ? at.permissions : 0;
+        e->is_hidden = d.name[0] == '.';
         e->is_link = LIBSSH2_SFTP_S_ISLNK(perm);
         if (e->is_link) {
-            char full[1600];
-            snprintf(full, sizeof(full), "%s%s%s", p->path,
-                     p->path[strlen(p->path) - 1] == '/' ? "" : "/", name);
-            LIBSSH2_SFTP_ATTRIBUTES st;
-            while ((rc = libssh2_sftp_stat(sftp, full, &st)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-            if (rc == 0) { attrs = st; perm = (st.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ? st.permissions : 0; }
+            char full[PATHBUF];
+            path_join(1, p->path, d.name, full, sizeof(full));
+            if (r_stat(full, &at) == 0) perm = (at.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ? at.permissions : 0;
             else e->is_broken = 1;
         }
         e->is_dir = !e->is_broken && LIBSSH2_SFTP_S_ISDIR(perm);
-        if (strcmp(name, "..") == 0) e->is_dir = 1;
         e->is_exe = !e->is_dir && (perm & LIBSSH2_SFTP_S_IXUSR);
-        e->size   = (!e->is_broken && (attrs.flags & LIBSSH2_SFTP_ATTR_SIZE)) ? attrs.filesize : 0;
-        e->mtime  = (!e->is_broken && (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME)) ? (int64_t)attrs.mtime : 0;
+        if (!e->is_broken) {
+            if (at.flags & LIBSSH2_SFTP_ATTR_SIZE)      e->size  = at.filesize;
+            if (at.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) e->mtime = (int64_t)at.mtime;
+        }
         fmt_unix_time(e->mtime, e->date, sizeof(e->date));
         fmt_sftp_mode(perm, e->is_link, e->mode);
     }
-    libssh2_sftp_closedir(dh);
-    // ".." を返さないサーバー向け（ルート以外では必ず先頭に置く）
-    if (!has_parent && strcmp(p->path, "/") != 0) {
-        FilerEntry *e = list_add(p);
-        if (e) { safe_copy(e->name, sizeof(e->name), ".."); e->is_dir = 1; }
-    }
+    dir_close(&d);
     return 0;
 }
 
@@ -1631,246 +1723,119 @@ static void pane_apply(FilerPane *p) {
     qsort(p->entries, p->count, sizeof(FilerEntry), entry_cmp);
 }
 
-// 1 つ上へ（パスを書き換えるだけ。読み込みは呼び出し側）
-static void pane_up(FilerPane *p) {
-    if (p->is_remote) {
-        if (strcmp(p->path, "/") == 0) return;
-        char *last = strrchr(p->path, '/');
-        if (!last) return;
-        if (last == p->path) { last[1] = '\0'; return; }
-        *last = '\0';
-    } else {
-        if (p->path[0] == '\0') return;
-        size_t l = strlen(p->path);
-        if (l > 3 && p->path[l-1] == '\\') p->path[--l] = '\0';
-        char *last = strrchr(p->path, '\\');
-        if (!last || (l <= 3 && p->path[1] == ':')) { p->path[0] = '\0'; return; }  // "C:\" → ドライブ一覧
-        *last = '\0';
-        if (strlen(p->path) == 2 && p->path[1] == ':') strcat(p->path, "\\");
-    }
-}
+// ===== ファイル転送・コピー・削除 ===============================
+// どれも 0 で成功、-1 で失敗。remote / sr / dr はそのパスがリモート側か
+static void progress_add_bytes(LONGLONG n);  // 進捗スピナー（後で定義）
 
-// dir にパス区切りで name をつないだものを out に入れる
-static void path_join(int remote, const char *dir, const char *name, char *out, size_t sz) {
-    size_t l = strlen(dir);
-    char sep = remote ? '/' : '\\';
-    if (!remote && l == 0) snprintf(out, sz, "%s\\", name);              // ドライブ一覧 → "C:\"
-    else if (l && dir[l-1] == sep) snprintf(out, sz, "%s%s", dir, name);
-    else snprintf(out, sz, "%s%c%s", dir, sep, name);
-}
-
-// ===== ファイル転送 ===========================================
-static void progress_add_bytes(LONGLONG n);  // forward
-
-static int upload_file(const char *lpath, const char *rpath,
-                       LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    FILE *f = fopen(lpath, "rb"); if (!f) return -1;
-    LIBSSH2_SFTP_HANDLE *rh;
-    while (!(rh = libssh2_sftp_open(sftp, rpath,
-                 LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
-                 LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
-                 LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            { fclose(f); return -1; }
-        Sleep(10);
-    }
+static int upload_file(const char *lpath, const char *rpath) {
+    FILE *f = fopen(lpath, "rb");
+    if (!f) return -1;
+    LIBSSH2_SFTP_HANDLE *rh = r_open(rpath, LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
+                                     LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
+                                     LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+    if (!rh) { fclose(f); return -1; }
     char buf[32768]; size_t nr; int ok = 0;
-    while ((nr = fread(buf, 1, sizeof(buf), f)) > 0) {
-        size_t sent = 0;
-        while (sent < nr) {
-            int rc;
-            while ((rc = libssh2_sftp_write(rh, buf+sent, nr-sent)) == LIBSSH2_ERROR_EAGAIN)
-                Sleep(10);
-            if (rc < 0) { ok = -1; goto up_done; }
-            sent += rc;
+    while (ok == 0 && (nr = fread(buf, 1, sizeof(buf), f)) > 0) {
+        for (size_t sent = 0; sent < nr; ) {
+            ssize_t rc;
+            SSH_RETRY(rc, libssh2_sftp_write(rh, buf + sent, nr - sent));
+            if (rc < 0) { ok = -1; break; }
+            sent += (size_t)rc;
             progress_add_bytes((LONGLONG)rc);
         }
     }
-up_done:
-    libssh2_sftp_close(rh); fclose(f); return ok;
+    if (ferror(f)) ok = -1;
+    r_close(rh);
+    fclose(f);
+    return ok;
 }
 
-static int download_file(const char *rpath, const char *lpath,
-                         LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    LIBSSH2_SFTP_HANDLE *rh;
-    while (!(rh = libssh2_sftp_open(sftp, rpath, LIBSSH2_FXF_READ, 0))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return -1;
-        Sleep(10);
-    }
+// 失敗したら書きかけのローカルファイルは消す
+static int download_file(const char *rpath, const char *lpath) {
+    LIBSSH2_SFTP_HANDLE *rh = r_open(rpath, LIBSSH2_FXF_READ, 0);
+    if (!rh) return -1;
     FILE *f = fopen(lpath, "wb");
-    if (!f) { libssh2_sftp_close(rh); return -1; }
-    char buf[32768]; int rc, ok = 0;
+    if (!f) { r_close(rh); return -1; }
+
+    char buf[32768]; int ok = 0;
     while (1) {
-        while ((rc = libssh2_sftp_read(rh, buf, sizeof(buf))) == LIBSSH2_ERROR_EAGAIN)
-            Sleep(10);
+        ssize_t rc;
+        SSH_RETRY(rc, libssh2_sftp_read(rh, buf, sizeof(buf)));
         if (rc == 0) break;
-        if (rc < 0) { ok = -1; break; }
-        fwrite(buf, 1, rc, f);
+        if (rc < 0 || fwrite(buf, 1, (size_t)rc, f) != (size_t)rc) { ok = -1; break; }
         progress_add_bytes((LONGLONG)rc);
     }
-    libssh2_sftp_close(rh); fclose(f);
+    r_close(rh);
+    if (fclose(f) != 0) ok = -1;
     if (ok < 0) DeleteFileA(lpath);
     return ok;
 }
 
-// ===== ディレクトリ操作（再帰） ===============================
-// フォルダを中身ごと消す。ジャンクション・シンボリックリンクは辿らずリンク自体だけを消す
-// （辿るとリンク先の中身を消してしまう）
-static int delete_local_recursive(const char *path) {
-    DWORD a = GetFileAttributesA(path);
-    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT))
-        return RemoveDirectoryA(path) ? 0 : -1;
-    char search[1200]; snprintf(search, sizeof(search), "%s\\*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(search, &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            char child[1200]; snprintf(child, sizeof(child), "%s\\%s", path, fd.cFileName);
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                delete_local_recursive(child);
-            else {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
-                    SetFileAttributesA(child, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
-                DeleteFileA(child);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-    return RemoveDirectoryA(path) ? 0 : -1;
+static int fs_mkdir(int remote, const char *path) {
+    if (remote) return r_mkdir(path) == 0 ? 0 : -1;
+    return CreateDirectoryA(path, NULL) ? 0 : -1;
 }
 
-static int delete_remote_recursive(const char *path,
-                                   LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    LIBSSH2_SFTP_HANDLE *dh;
-    while (!(dh = libssh2_sftp_opendir(sftp, path))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return -1;
-        Sleep(10);
-    }
-    char name[512]; LIBSSH2_SFTP_ATTRIBUTES attrs;
-    while (1) {
-        int rc;
-        while ((rc = libssh2_sftp_readdir(dh, name, sizeof(name), &attrs))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        if (rc <= 0) break;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        char child[1200]; snprintf(child, sizeof(child), "%s/%s", path, name);
-        if (LIBSSH2_SFTP_S_ISDIR(attrs.permissions))
-            delete_remote_recursive(child, session, sftp);
-        else { int rc; while ((rc=libssh2_sftp_unlink(sftp,child))==LIBSSH2_ERROR_EAGAIN) Sleep(10); }
-    }
-    libssh2_sftp_closedir(dh);
-    int rc;
-    while ((rc = libssh2_sftp_rmdir(sftp, path)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    return rc;
-}
-
-static int upload_dir(const char *lpath, const char *rpath,
-                      LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    while (libssh2_sftp_mkdir(sftp, rpath, SFTP_DIR_MODE) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    char search[1200]; snprintf(search, sizeof(search), "%s\\*", lpath);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(search, &fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    int ok = 0;
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        char lc[1200], rc2[1200];
-        snprintf(lc,  sizeof(lc),  "%s\\%s", lpath, fd.cFileName);
-        snprintf(rc2, sizeof(rc2), "%s/%s",  rpath, fd.cFileName);
-        ok |= (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            ? upload_dir(lc, rc2, session, sftp)
-            : upload_file(lc, rc2, session, sftp);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h); return ok;
-}
-
-static int download_dir(const char *rpath, const char *lpath,
-                        LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    CreateDirectoryA(lpath, NULL);
-    LIBSSH2_SFTP_HANDLE *dh;
-    while (!(dh = libssh2_sftp_opendir(sftp, rpath))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return -1;
-        Sleep(10);
-    }
-    char name[512]; LIBSSH2_SFTP_ATTRIBUTES attrs; int ok = 0;
-    while (1) {
-        int rc;
-        while ((rc = libssh2_sftp_readdir(dh, name, sizeof(name), &attrs))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        if (rc <= 0) break;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        char rc2[1200], lc[1200];
-        snprintf(rc2, sizeof(rc2), "%s/%s",  rpath, name);
-        snprintf(lc,  sizeof(lc),  "%s\\%s", lpath, name);
-        ok |= LIBSSH2_SFTP_S_ISDIR(attrs.permissions)
-            ? download_dir(rc2, lc, session, sftp)
-            : download_file(rc2, lc, session, sftp);
-    }
-    libssh2_sftp_closedir(dh); return ok;
-}
-
-// リモート → リモートのファイルコピー（SFTP にコピー命令はないので一時ファイル経由）
-static int copy_remote_file(const char *src, const char *dst,
-                            LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
+// ファイル 1 つのコピー（4 方向）。リモート → リモートは SFTP にコピー命令がないので一時ファイル経由
+static int copy_file(int sr, const char *src, int dr, const char *dst) {
+    if (!sr && !dr) return CopyFileA(src, dst, FALSE) ? 0 : -1;
+    if (!sr) return upload_file(src, dst);
+    if (!dr) return download_file(src, dst);
     static unsigned seq = 0;
-    char tmpdir[MAX_PATH]; GetTempPathA(MAX_PATH, tmpdir);
-    char tmpf[MAX_PATH + 64];
+    char tmpdir[MAX_PATH], tmpf[MAX_PATH + 64];
+    GetTempPathA(sizeof(tmpdir), tmpdir);
     snprintf(tmpf, sizeof(tmpf), "%ssshftp_%lu_%u.tmp", tmpdir, GetCurrentProcessId(), seq++);
-    int ok = download_file(src, tmpf, session, sftp);
-    if (ok == 0) ok = upload_file(tmpf, dst, session, sftp);
+    int ok = download_file(src, tmpf);
+    if (ok == 0) ok = upload_file(tmpf, dst);
     DeleteFileA(tmpf);
     return ok;
 }
 
-static int copy_remote_dir(const char *src, const char *dst,
-                           LIBSSH2_SESSION *session, LIBSSH2_SFTP *sftp) {
-    while (libssh2_sftp_mkdir(sftp, dst, SFTP_DIR_MODE) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    LIBSSH2_SFTP_HANDLE *dh;
-    while (!(dh = libssh2_sftp_opendir(sftp, src))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return -1;
-        Sleep(10);
+// フォルダを中身ごとコピー（4 方向）。コピー先のフォルダがすでにあれば（上書き時）その中へ
+static int copy_tree(int sr, const char *src, int dr, const char *dst) {
+    fs_mkdir(dr, dst);
+    DirIter d;
+    if (dir_open(&d, sr, src) < 0) return -1;
+    int ok = 0;
+    while (dir_next(&d)) {
+        char sc[PATHBUF], dc[PATHBUF];
+        path_join(sr, src, d.name, sc, sizeof(sc));
+        path_join(dr, dst, d.name, dc, sizeof(dc));
+        ok |= d.is_dir ? copy_tree(sr, sc, dr, dc) : copy_file(sr, sc, dr, dc);
     }
-    char name[512]; LIBSSH2_SFTP_ATTRIBUTES attrs; int ok = 0;
-    while (1) {
-        int rc;
-        while ((rc = libssh2_sftp_readdir(dh, name, sizeof(name), &attrs))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        if (rc <= 0) break;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-        char sc[1200], dc[1200];
-        snprintf(sc, sizeof(sc), "%s/%s", src, name);
-        snprintf(dc, sizeof(dc), "%s/%s", dst, name);
-        if (LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) {
-            ok |= copy_remote_dir(sc, dc, session, sftp);
-        } else {
-            ok |= copy_remote_file(sc, dc, session, sftp);
-        }
-    }
-    libssh2_sftp_closedir(dh); return ok;
+    dir_close(&d);
+    return ok;
 }
 
-static int copy_local_dir(const char *src, const char *dst) {
-    CreateDirectoryA(dst, NULL);
-    char search[1200]; snprintf(search, sizeof(search), "%s\\*", src);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(search, &fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    int ok = 0;
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        char sc[1200], dc[1200];
-        snprintf(sc, sizeof(sc), "%s\\%s", src, fd.cFileName);
-        snprintf(dc, sizeof(dc), "%s\\%s", dst, fd.cFileName);
-        ok |= (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            ? copy_local_dir(sc, dc)
-            : (CopyFileA(sc, dc, FALSE) ? 0 : -1);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h); return ok;
+// ローカルのファイルを消す（読み取り専用なら外してから）
+static int local_unlink(const char *path) {
+    DWORD a = GetFileAttributesA(path);
+    if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesA(path, a & ~FILE_ATTRIBUTE_READONLY);
+    return DeleteFileA(path) ? 0 : -1;
+}
+
+// フォルダを中身ごと消す。ローカルのジャンクション・シンボリックリンクは辿らずリンク自体だけを消す
+// （辿るとリンク先の中身を消してしまう）。リモートのリンクは dir_next がフォルダ扱いしないので unlink される
+static int delete_tree(int remote, const char *path) {
+    if (!remote) {
+        DWORD a = GetFileAttributesA(path);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT))
+            return RemoveDirectoryA(path) ? 0 : -1;
+    }
+    DirIter d;
+    if (dir_open(&d, remote, path) == 0) {
+        while (dir_next(&d)) {
+            char child[PATHBUF];
+            path_join(remote, path, d.name, child, sizeof(child));
+            if (d.is_dir)    delete_tree(remote, child);
+            else if (remote) r_unlink(child);
+            else             local_unlink(child);
+        }
+        dir_close(&d);
+    }
+    if (remote) return r_rmdir(path) == 0 ? 0 : -1;
+    return RemoveDirectoryA(path) ? 0 : -1;
 }
 
 // ===== 確認ダイアログ =========================================
@@ -1892,9 +1857,6 @@ static int choose_dialog(int cols, int rows, const char *color, const char *titl
     }
     if (inner > cols - 8) inner = cols - 8;
     if (inner < 16) inner = 16;
-    static char dashes[512];              // 末尾から n 文字ぶんを '-' の列として使う
-    if (!dashes[0]) memset(dashes, '-', sizeof(dashes) - 1);
-    if (inner > (int)sizeof(dashes) - 3) inner = (int)sizeof(dashes) - 3;
     int bw = inner + 4;                  // "| " + inner + " |"
     int bh = nlines + 5;                 // 上枠・空行・本文・空行・ボタン・下枠
     int top  = (rows - bh) / 2 + 1; if (top  < 1) top  = 1;
@@ -1913,7 +1875,7 @@ static int choose_dialog(int cols, int rows, const char *color, const char *titl
         move_xy(r++, left);
         wprint(color); wprint("+- "); wprint(C_HELP); wprint_w(title, tw);
         wprint(RESET); wprint(color); wprint(" ");
-        wprint(dashes + (sizeof(dashes) - 1) - (inner - tw - 1));
+        put_dashes(inner - tw - 1);
         wprint("+" RESET);
         // 空行・本文・空行（i=-1 と i=nlines が空行）
         for (int i = -1; i <= nlines; i++) {
@@ -1925,7 +1887,7 @@ static int choose_dialog(int cols, int rows, const char *color, const char *titl
         // ボタン行
         int by = r;
         move_xy(r++, left);
-        wprint(color); wprint("|" RESET " "); wprint_w("", padl);
+        wprint(color); wprint("|" RESET " "); put_spaces(padl);
         int used = 0;
         for (int i = 0; i < nb; i++) {
             if (i) { wprint("   "); used += 3; }
@@ -1934,11 +1896,11 @@ static int choose_dialog(int cols, int rows, const char *color, const char *titl
             if (i == sel) wprint(RESET);
             used += (int)strlen(labels[i]);
         }
-        wprint_w("", inner - padl - used); wprint(" "); wprint(color); wprint("|" RESET);
+        put_spaces(inner - padl - used); wprint(" "); wprint(color); wprint("|" RESET);
         // 下枠
         move_xy(r++, left);
         wprint(color); wprint("+");
-        wprint(dashes + (sizeof(dashes) - 1) - (inner + 2));
+        put_dashes(inner + 2);
         wprint("+" RESET);
         out_end();
 
@@ -1988,14 +1950,8 @@ typedef struct {
 
 static ProgressState g_prog;
 
-static void fmt_bytes(LONGLONG b, char *out, size_t sz) {
-    if      (b < 1024LL)              snprintf(out, sz, "%lldB",   b);
-    else if (b < 1024LL*1024)         snprintf(out, sz, "%.1fK",   (double)b/1024);
-    else if (b < 1024LL*1024*1024)    snprintf(out, sz, "%.1fM",   (double)b/(1024*1024));
-    else                              snprintf(out, sz, "%.1fG",   (double)b/(1024LL*1024*1024));
-}
-
-DWORD WINAPI progress_thread(LPVOID arg) {
+// 120ms ごとに最下行へ " | ラベル  転送量" を書く（out_begin していないスレッドなので直接書かれる）
+static DWORD WINAPI progress_thread(LPVOID arg) {
     (void)arg;
     static const char *frames[] = { "|", "/", "-", "\\" };
     int fi = 0;
@@ -2009,17 +1965,9 @@ DWORD WINAPI progress_thread(LPVOID arg) {
         LeaveCriticalSection(&g_prog.cs);
 
         char bstr[32] = "";
-        if (b > 0) fmt_bytes(b, bstr, sizeof(bstr));
-
-        char line[512];
-        if (bstr[0])
-            snprintf(line, sizeof(line), " %s %s  %s", frames[fi], lbl, bstr);
-        else
-            snprintf(line, sizeof(line), " %s %s", frames[fi], lbl);
+        if (b > 0) { bstr[0] = ' '; bstr[1] = ' '; fmt_size((uint64_t)b, bstr + 2, sizeof(bstr) - 2); }
+        wprintf2(ESC "[%d;1H" ESC "[2K" C_YEL " %s %s%s" RESET, rows, frames[fi], lbl, bstr);
         fi = (fi + 1) % 4;
-
-        move_xy(rows, 1); clr_line();
-        wprint(C_YEL); wprint(line); wprint(RESET);
     }
     return 0;
 }
@@ -2112,30 +2060,30 @@ static void dlg_add_items(DlgLines *d, const char *verb, FilerEntry *const *item
 }
 
 // ===== LS_COLORS からフォルダ色を取得 ========================
-static void detect_dir_color(LIBSSH2_SESSION *session) {
-    LIBSSH2_CHANNEL *ch;
-    while (!(ch = libssh2_channel_open_session(session))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            return;
-        Sleep(10);
-    }
+// チャネルを閉じて解放する。非ブロッキングなので EAGAIN の間は呼び直す（そうしないと解放されずに残る）。
+// close は相手の CLOSE を待つ（SSH では CLOSE には必ず CLOSE が返る。応えなければ 3 秒で諦める）
+static void channel_close_free(LIBSSH2_CHANNEL *ch) {
     int rc;
-    while ((rc = libssh2_channel_exec(ch, "echo $LS_COLORS")) == LIBSSH2_ERROR_EAGAIN)
-        Sleep(10);
-    if (rc != 0) { libssh2_channel_free(ch); return; }
-    char buf[4096] = {0}; int total = 0;
-    while (total < (int)sizeof(buf) - 1) {
-        int n;
-        while ((n = libssh2_channel_read(ch, buf + total, sizeof(buf) - 1 - total))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+    SSH_RETRY_CLEANUP(rc, libssh2_channel_close(ch));
+    SSH_RETRY_CLEANUP(rc, libssh2_channel_free(ch));
+}
+
+static void detect_dir_color(void) {
+    LIBSSH2_CHANNEL *ch;
+    while (!(ch = libssh2_channel_open_session(g_ses)) && ssh_again()) Sleep(10);
+    if (!ch) return;
+    char buf[4096] = {0};
+    int rc, total = 0;
+    SSH_RETRY(rc, libssh2_channel_exec(ch, "echo $LS_COLORS"));
+    while (rc == 0 && total < (int)sizeof(buf) - 1) {
+        ssize_t n;
+        SSH_RETRY(n, libssh2_channel_read(ch, buf + total, sizeof(buf) - 1 - total));
         if (n <= 0) break;
-        total += n;
+        total += (int)n;
     }
-    libssh2_channel_send_eof(ch);
-    libssh2_channel_wait_eof(ch);
-    libssh2_channel_wait_closed(ch);
-    libssh2_channel_free(ch);
+    channel_close_free(ch);
     const char *p = strstr(buf, "di=");
+
     if (!p) return;
     p += 3;
     char code[36]; int i = 0;
@@ -2168,8 +2116,6 @@ static void detect_dir_color(LIBSSH2_SESSION *session) {
 typedef struct { int x0, x1, key; } HintHit;   // コマンド行のヒントのクリック範囲
 
 static struct {
-    LIBSSH2_SESSION *session;
-    LIBSSH2_SFTP    *sftp;
     int     active;            // 0=ローカル 1=リモート
     int     cols, rows, vis;   // 画面サイズと一覧の行数
     int     ins;               // 検索モード（INS）中
@@ -2208,40 +2154,19 @@ static void filer_layout(void) {
     if (g_fu.vis < 1) g_fu.vis = 1;
 }
 
-// ---- UTF-8 ユーティリティ ------------------------------------
-static size_t utf8_prev(const char *s, size_t i) {
-    while (i > 0) { i--; if (((unsigned char)s[i] & 0xC0) != 0x80) break; }
-    return i;
-}
-static int utf8_put(unsigned cp, char *out) {
-    if (cp < 0x80)    { out[0] = (char)cp; return 1; }
-    if (cp < 0x800)   { out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-    if (cp < 0x10000) { out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
-    out[0] = (char)(0xF0 | (cp >> 18)); out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[3] = (char)(0x80 | (cp & 0x3F)); return 4;
-}
-// Ctrl-w: 末尾の 1 語（空白区切り）を消した長さを返す
-static size_t utf8_del_word(const char *s, size_t i) {
-    while (i > 0 && s[i-1] == ' ') i--;
-    while (i > 0 && s[i-1] != ' ') i = utf8_prev(s, i);
-    return i;
-}
-
-static void put_spaces(int n) { if (n > 0) wprint_w("", n); }
-static void put_dashes(int n) {
-    static char d[1024];
-    if (!d[0]) memset(d, '-', sizeof(d) - 1);
-    if (n <= 0) return;
-    if (n > (int)sizeof(d) - 1) n = (int)sizeof(d) - 1;
-    wprint(d + (sizeof(d) - 1) - n);
-}
-
 // ---- ペインの状態 --------------------------------------------
 static FilerEntry *pane_sel(FilerPane *p) {
     if (p->count <= 0 || p->selected < 0 || p->selected >= p->count) return NULL;
     return &p->entries[p->selected];
 }
+// 選択中の項目の名前（なければ ""）。一覧を作り直した後に同じ項目を選び直すために覚えておく
+static void pane_sel_name(FilerPane *p, char *out, size_t sz) {
+    FilerEntry *e = pane_sel(p);
+    safe_copy(out, sz, e ? e->name : "");
+}
+static int is_drive_list(FilerPane *p) { return !p->is_remote && !p->path[0]; }
+// 一覧の先頭が ".." なら 1（件数・位置の表示から除く）
+static int pane_parents(FilerPane *p) { return p->count > 0 && entry_is_parent(&p->entries[0]); }
 
 // カーソルとスクロールを範囲内に収め、カーソルを画面内に置く
 static void pane_clamp(FilerPane *p) {
@@ -2263,21 +2188,14 @@ static int pane_select_name(FilerPane *p, const char *name) {
 
 // 読み込んで表示用の一覧を作る。keep_marks なら同じ名前のマークを引き継ぐ
 static int pane_list(FilerPane *p, int keep_marks) {
-    char (*mk)[512] = NULL;
+    static char mk[FILER_MAX][sizeof(((FilerEntry *)0)->name)];   // 読み直す前にマークしていた名前
     int nmk = 0;
-    if (keep_marks) {
-        for (int i = 0; i < p->nall; i++) if (p->all[i].marked) nmk++;
-        if (nmk && (mk = malloc((size_t)nmk * 512)) != NULL) {
-            int k = 0;
-            for (int i = 0; i < p->nall; i++)
-                if (p->all[i].marked) safe_copy(mk[k++], 512, p->all[i].name);
-        } else nmk = 0;
-    }
-    int rc = p->is_remote ? list_remote(p, g_fu.session, g_fu.sftp) : list_local(p);
+    for (int i = 0; keep_marks && i < p->nall; i++)
+        if (p->all[i].marked) safe_copy(mk[nmk++], sizeof(mk[0]), p->all[i].name);
+    int rc = p->is_remote ? list_remote(p) : list_local(p);
     for (int i = 0; i < p->nall && nmk; i++)
         for (int k = 0; k < nmk; k++)
             if (strcmp(p->all[i].name, mk[k]) == 0) { p->all[i].marked = 1; break; }
-    free(mk);
     pane_apply(p);
     pane_clamp(p);
     return rc;
@@ -2285,9 +2203,8 @@ static int pane_list(FilerPane *p, int keep_marks) {
 
 // 選択中の名前とスクロール位置を保って読み直す（行が増減しても別のファイルに飛ばない）
 static void pane_reload(FilerPane *p) {
-    char was[512] = "";
-    FilerEntry *e = pane_sel(p);
-    if (e) safe_copy(was, sizeof(was), e->name);
+    char was[512];
+    pane_sel_name(p, was, sizeof(was));
     int sc = p->scroll;
     pane_list(p, 1);
     pane_select_name(p, was);
@@ -2297,9 +2214,8 @@ static void pane_reload(FilerPane *p) {
 
 // 並び順・隠しファイルの切り替え後: 読み直さずに一覧だけ作り直す
 static void pane_reapply(FilerPane *p) {
-    char was[512] = "";
-    FilerEntry *e = pane_sel(p);
-    if (e) safe_copy(was, sizeof(was), e->name);
+    char was[512];
+    pane_sel_name(p, was, sizeof(was));
     pane_apply(p);
     if (!pane_select_name(p, was)) pane_clamp(p);
 }
@@ -2322,24 +2238,14 @@ static int pane_cd(FilerPane *p, const char *path) {
 
 // 絞り込みを設定する。検索中は一番よく一致した項目（.. の次）に、解除ならそれまでの項目にカーソルを置く
 static void pane_set_filter(FilerPane *p, const char *text) {
-    char was[512] = "";
-    FilerEntry *e = pane_sel(p);
-    if (e) safe_copy(was, sizeof(was), e->name);
+    char was[512];
+    pane_sel_name(p, was, sizeof(was));
     safe_copy(p->filter, sizeof(p->filter), text);
     pane_apply(p);
     p->selected = p->scroll = 0;
     if (!text[0]) pane_select_name(p, was);
-    else if (p->count > 1 && entry_is_parent(&p->entries[0])) p->selected = 1;
+    else if (p->count > 1 && pane_parents(p)) p->selected = 1;
     pane_clamp(p);
-}
-
-static int remote_realpath(const char *in, char *out, size_t sz) {
-    int rc;
-    while ((rc = libssh2_sftp_realpath(g_fu.sftp, in, out, (unsigned)sz - 1)) == LIBSSH2_ERROR_EAGAIN)
-        Sleep(10);
-    if (rc <= 0) return -1;
-    out[rc < (int)sz ? rc : (int)sz - 1] = '\0';
-    return 0;
 }
 
 // ---- カーソル移動 --------------------------------------------
@@ -2409,7 +2315,7 @@ static int pane_targets(FilerPane *p, FilerEntry **out) {
 
 // ---- 描画 ----------------------------------------------------
 static void pane_disp_path(FilerPane *p, char *out, size_t sz) {
-    if (!p->is_remote && !p->path[0]) { safe_copy(out, sz, "My Computer"); return; }
+    if (is_drive_list(p)) { safe_copy(out, sz, "My Computer"); return; }
     const char *home = p->is_remote ? g_fu.rhome : g_fu.lhome;
     size_t n = strlen(home);
     char sep = p->is_remote ? '/' : '\\';
@@ -2425,7 +2331,7 @@ static void path_fit(const char *path, char *out, size_t sz, int maxw) {
     if (maxw < 4) { safe_copy(out, sz, ""); return; }
     if (utf8_str_width(path) <= maxw) { safe_copy(out, sz, path); return; }
     const char *p = path;
-    while (*p && utf8_str_width(p) > maxw - 3) { unsigned cp; p += utf8_next_lower(p, &cp); }
+    while (*p && utf8_str_width(p) > maxw - 3) { unsigned cp; p += utf8_next(p, &cp); }
     snprintf(out, sz, "...%s", p);
 }
 
@@ -2438,16 +2344,16 @@ static int draw_fname(const char *name, const char *suffix, int maxw,
     int limit = fits ? maxw : maxw - sw - 1;
     int used = 0;
     const char *p = name;
-    char ch[8];
     while (*p) {
         unsigned cp;
-        int nb = utf8_next_lower(p, &cp);
+        int nb = utf8_next(p, &cp);
         int cw = utf8_display_width(cp);
         if (used + cw > limit) break;
-        memcpy(ch, p, nb); ch[nb] = '\0';
         int off = (int)(p - name);
-        if (matched && off < FZ_MAX && matched[off]) { wprint(C_HIT); wprint(ch); wprint(base); }
-        else wprint(ch);
+        int hit = matched && off < FZ_MAX && matched[off];
+        if (hit) wprint(C_HIT);
+        wprint_n(p, (size_t)nb);
+        if (hit) wprint(base);
         used += cw; p += nb;
     }
     if (!fits && maxw - sw >= 1) { wprint("~"); used++; }
@@ -2523,7 +2429,7 @@ static void draw_fpane(int pi, int bx, int bw) {
     wprint(bc); put_dashes(w - 1 - tw); wprint("+" RESET);
 
     // 検索欄: " > 文字列           一致数/全体 "
-    int parents = (p->count > 0 && entry_is_parent(&p->entries[0])) ? 1 : 0;
+    int parents = pane_parents(p);
     char cnt[40];
     snprintf(cnt, sizeof(cnt), "%d/%d ", p->count - parents, p->total);
     int cw = (int)strlen(cnt);
@@ -2550,7 +2456,7 @@ static void draw_fpane(int pi, int bx, int bw) {
         wprint(bc); wprint("|" RESET);
     }
     // 中身がないことを空白のままにせず言葉で示す
-    if (p->count - parents == 0 && g_fu.vis > 1 && (p->is_remote || p->path[0])) {
+    if (p->count - parents == 0 && g_fu.vis > 1 && !is_drive_list(p)) {
         char m[320];
         if (p->filter[0]) snprintf(m, sizeof(m), "No match for \"%.200s\"", p->filter);
         else safe_copy(m, sizeof(m), "(empty folder)");
@@ -2576,7 +2482,7 @@ static void draw_fstatus(void) {
     if (g_clip.count)
         snprintf(sel + strlen(sel), sizeof(sel) - strlen(sel), "%s %d  ",
                  g_clip.cut ? "Cut" : "Copy", g_clip.count);
-    int parents = (p->count > 0 && entry_is_parent(&p->entries[0])) ? 1 : 0;
+    int parents = pane_parents(p);
     int total = p->count - parents, at = p->selected + 1 - parents;
     if (total <= 0)  snprintf(pos, sizeof(pos), " 0/0 ");
     else if (at <= 0) snprintf(pos, sizeof(pos), " -/%d ", total);
@@ -2589,7 +2495,7 @@ static void draw_fstatus(void) {
     if (avail < 0) { wprint_w(right, cols - 5); wprint(RESET); return; }
     char info[96] = "";
     FilerEntry *e = pane_sel(p);
-    if (e && !entry_is_parent(e) && (p->is_remote || p->path[0])) {
+    if (e && !entry_is_parent(e) && !is_drive_list(p)) {
         char sz[16]; fsize_str(e, sz, sizeof(sz));
         snprintf(info, sizeof(info), " %s  %s  %s", e->mode, e->date, sz);
         if (utf8_str_width(info) > avail - 1) snprintf(info, sizeof(info), " %s  %s", e->mode, sz);
@@ -2629,8 +2535,8 @@ static void draw_fcmdline(void) {
         {"d:Del", 'd'}, {"r:Rename", 'r'}, {"Tab:Pane", KEY_TAB}, {"g:Goto", 'g'},
         {"::Cmd", ':'}, {"?:Help", '?'}, {"q:Close", 'q'},
     }, ins[] = {
-        {"Enter:Open", KEY_ENTER}, {"ESC:Cancel", KEY_ESC}, {"C-f:KeepFilter", 6},
-        {"Tab/Up/Dn:Move", 0}, {"C-u:Clear", 21},
+        {"Enter:Open", KEY_ENTER}, {"ESC:Cancel", KEY_ESC}, {"C-f:KeepFilter", CTRL('f')},
+        {"Tab/Up/Dn:Move", 0}, {"C-u:Clear", CTRL('u')},
     };
     int col = 2;
     if (g_fu.ins) {
@@ -2680,7 +2586,7 @@ static int filer_input(const char *prompt, char *buf, size_t sz, const char *def
         int pw = utf8_str_width(prompt);
         int avail = cols - 3 - pw;
         const char *shown = buf;  // 長いときは末尾が見えるように先頭を省く
-        while (*shown && utf8_str_width(shown) > avail - 1) { unsigned cp; shown += utf8_next_lower(shown, &cp); }
+        while (*shown && utf8_str_width(shown) > avail - 1) { unsigned cp; shown += utf8_next(shown, &cp); }
         out_begin();
         move_xy(rows, 1); wprint(ESC "[2K");
         move_xy(rows, 2); wprint(C_BOLD); wprint(prompt); wprint(RESET);
@@ -2693,18 +2599,13 @@ static int filer_input(const char *prompt, char *buf, size_t sz, const char *def
         out_end();
 
         int key = read_key();
-        size_t len = strlen(buf);
         if (key == KEY_ESC || key == KEY_HOTKEY || key == 0) break;
         if (key == KEY_ENTER) { ok = 1; break; }
         if (key == KEY_RESIZE) { wprint(CLEAR); filer_draw(); continue; }
-        if (key == 8)  { buf[utf8_prev(buf, len)] = '\0'; continue; }
-        if (key == 21) { buf[0] = '\0'; continue; }
-        if (key == 23) { buf[utf8_del_word(buf, len)] = '\0'; continue; }
-        char u[8]; int un = 0;
-        if (key == KEY_WCHAR) un = utf8_put(g_key_wch, u);
-        else if (key >= 32 && key < 127) { u[0] = (char)key; un = 1; }
-        if (un && len + un < sz) { memcpy(buf + len, u, un); buf[len + un] = '\0'; }
+        size_t cur = strlen(buf);   // カーソルは常に末尾
+        line_edit(buf, sz, &cur, key);
     }
+
     g_key_raw = 0;
     wprint(ESC "[?25l");
     return ok;
@@ -2757,7 +2658,8 @@ static int menu_popup(const char *title, const char *pending, const MenuItem *it
     return result;
 }
 
-// ---- ファイル操作の下請け ------------------------------------
+// ---- ファイル操作の下請け（ローカル・リモート共通） ----------
+// あれば 1（is_dir にフォルダかどうか）
 static int fs_stat(int remote, const char *path, int *is_dir) {
     if (!remote) {
         DWORD a = GetFileAttributesA(path);
@@ -2765,42 +2667,44 @@ static int fs_stat(int remote, const char *path, int *is_dir) {
         if (is_dir) *is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
         return 1;
     }
-    LIBSSH2_SFTP_ATTRIBUTES at; int rc;
-    while ((rc = libssh2_sftp_stat(g_fu.sftp, path, &at)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    if (rc != 0) return 0;
+    LIBSSH2_SFTP_ATTRIBUTES at;
+    if (r_stat(path, &at) != 0) return 0;
     if (is_dir) *is_dir = LIBSSH2_SFTP_S_ISDIR(at.permissions);
     return 1;
 }
 
-// 削除。リンク（ジャンクション・シンボリックリンク）はリンク自体だけを消す
+// 削除（フォルダは中身ごと）。リンク（ジャンクション・シンボリックリンク）はリンク自体だけを消す
 static int fs_delete(int remote, const char *path, int is_dir, int is_link) {
-    if (!remote) {
-        if (is_dir) return is_link ? (RemoveDirectoryA(path) ? 0 : -1) : delete_local_recursive(path);
-        DWORD a = GetFileAttributesA(path);
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
-            SetFileAttributesA(path, a & ~FILE_ATTRIBUTE_READONLY);
-        return DeleteFileA(path) ? 0 : -1;
-    }
-    if (is_dir && !is_link) return delete_remote_recursive(path, g_fu.session, g_fu.sftp) == 0 ? 0 : -1;
-    int rc;
-    while ((rc = libssh2_sftp_unlink(g_fu.sftp, path)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    return rc == 0 ? 0 : -1;
+    if (is_dir && !is_link) return delete_tree(remote, path);
+    if (remote) return r_unlink(path) == 0 ? 0 : -1;
+    if (is_dir) return RemoveDirectoryA(path) ? 0 : -1;   // フォルダへのリンク
+    return local_unlink(path);
 }
 
 // コピー（4 方向: ローカル/リモート → ローカル/リモート）
 static int fs_copy(int sr, const char *src, int dr, const char *dst, int is_dir) {
-    LIBSSH2_SESSION *s = g_fu.session; LIBSSH2_SFTP *f = g_fu.sftp;
-    if (!sr && dr) return is_dir ? upload_dir(src, dst, s, f)      : upload_file(src, dst, s, f);
-    if (sr && !dr) return is_dir ? download_dir(src, dst, s, f)    : download_file(src, dst, s, f);
-    if (sr && dr)  return is_dir ? copy_remote_dir(src, dst, s, f) : copy_remote_file(src, dst, s, f);
-    return is_dir ? copy_local_dir(src, dst) : (CopyFileA(src, dst, FALSE) ? 0 : -1);
+    return is_dir ? copy_tree(sr, src, dr, dst) : copy_file(sr, src, dr, dst);
 }
 
 static int fs_rename(int remote, const char *src, const char *dst) {
-    if (!remote) return MoveFileExA(src, dst, MOVEFILE_COPY_ALLOWED) ? 0 : -1;
-    int rc;
-    while ((rc = libssh2_sftp_rename(g_fu.sftp, src, dst)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    return rc == 0 ? 0 : -1;
+    if (remote) return r_rename(src, dst) == 0 ? 0 : -1;
+    return MoveFileExA(src, dst, MOVEFILE_COPY_ALLOWED) ? 0 : -1;
+}
+
+// 空のファイルを作る（あれば失敗）
+static int fs_touch(int remote, const char *path) {
+    if (remote) {
+        LIBSSH2_SFTP_HANDLE *h = r_open(path, LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_EXCL,
+                                        LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
+                                        LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
+        if (!h) return -1;
+        r_close(h);
+        return 0;
+    }
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    CloseHandle(h);
+    return 0;
 }
 
 static int path_eq(int remote, const char *a, const char *b) {
@@ -2830,33 +2734,12 @@ static void unique_copy_name(int remote, const char *dir, const char *name, int 
     }
 }
 
-static int is_drive_list(FilerPane *p) { return !p->is_remote && !p->path[0]; }
-
 // ---- 各コマンド ----------------------------------------------
 static void go_parent(void) {
     FilerPane *p = AP;
-    char came[512] = "";
-    if (p->is_remote) {
-        if (strcmp(p->path, "/") == 0) return;
-        const char *s = strrchr(p->path, '/');
-        safe_copy(came, sizeof(came), s ? s + 1 : "");
-    } else {
-        if (!p->path[0]) return;
-        size_t l = strlen(p->path);
-        if (l <= 3 && p->path[1] == ':') snprintf(came, sizeof(came), "%c:", p->path[0]);
-        else {
-            char tmp[1024]; safe_copy(tmp, sizeof(tmp), p->path);
-            if (l && tmp[l-1] == '\\') tmp[l-1] = '\0';
-            const char *s = strrchr(tmp, '\\');
-            safe_copy(came, sizeof(came), s ? s + 1 : "");
-        }
-    }
-    char old[1024], np[1024];
-    safe_copy(old, sizeof(old), p->path);
-    pane_up(p);
-    safe_copy(np, sizeof(np), p->path);
-    safe_copy(p->path, sizeof(p->path), old);
-    if (pane_cd(p, np) == 0) pane_select_name(p, came);  // 今いたフォルダにカーソルを合わせる
+    char parent[1024], came[512];
+    if (!path_parent(p->is_remote, p->path, parent, sizeof(parent), came, sizeof(came))) return;
+    if (pane_cd(p, parent) == 0) pane_select_name(p, came);  // 今いたフォルダにカーソルを合わせる
 }
 
 static void open_selected(void) {
@@ -3089,29 +2972,8 @@ static void create_entry(const char *arg, int dir) {
     char path[1600];
     path_join(p->is_remote, p->path, name, path, sizeof(path));
     if (fs_stat(p->is_remote, path, NULL)) { fmsg(1, "Already exists: %s", name); return; }
-    int ok;
-    if (!p->is_remote) {
-        if (dir) ok = CreateDirectoryA(path, NULL) != 0;
-        else {
-            HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-            ok = h != INVALID_HANDLE_VALUE;
-            if (ok) CloseHandle(h);
-        }
-    } else if (dir) {
-        int rc;
-        while ((rc = libssh2_sftp_mkdir(g_fu.sftp, path, SFTP_DIR_MODE)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        ok = rc == 0;
-    } else {
-        LIBSSH2_SFTP_HANDLE *h;
-        while (!(h = libssh2_sftp_open(g_fu.sftp, path, LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_EXCL,
-                                       LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
-                                       LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH)) &&
-               libssh2_session_last_error(g_fu.session, NULL, NULL, 0) == LIBSSH2_ERROR_EAGAIN)
-            Sleep(10);
-        ok = h != NULL;
-        if (h) libssh2_sftp_close(h);
-    }
-    if (!ok) { fmsg(1, "Failed to create: %s", name); return; }
+    int rc = dir ? fs_mkdir(p->is_remote, path) : fs_touch(p->is_remote, path);
+    if (rc != 0) { fmsg(1, "Failed to create: %s", name); return; }
     pane_reload(p);
     pane_select_name(p, name);
     fmsg(0, "Created %s: %s", dir ? "folder" : "file", name);
@@ -3166,10 +3028,13 @@ static void toggle_hidden(void) {
     fmsg(0, g_fshow_hidden ? "Hidden files: shown" : "Hidden files: hidden (NoDot)");
 }
 
+// マウス無効中は簡易編集（端末の範囲選択）を戻す
 static void filer_mouse_mode(void) {
-    SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT |
-                          (g_fu.mouse ? ENABLE_MOUSE_INPUT : ENABLE_QUICK_EDIT_MODE));
+    if (g_fu.mouse) mouse_input_mode();
+    else SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
+                               ENABLE_WINDOW_INPUT | ENABLE_QUICK_EDIT_MODE);
 }
+
 static void toggle_mouse(void) {
     g_fu.mouse = !g_fu.mouse;
     filer_mouse_mode();
@@ -3185,7 +3050,7 @@ static void cmd_cd(const char *arg) {
         if (arg[0] == '~') snprintf(raw, sizeof(raw), "%s%s", g_fu.rhome, arg + 1);
         else if (arg[0] == '/') safe_copy(raw, sizeof(raw), arg);
         else path_join(1, p->path, arg, raw, sizeof(raw));
-        if (remote_realpath(raw, path, sizeof(path)) < 0) safe_copy(path, sizeof(path), raw);
+        if (r_realpath(raw, path, sizeof(path)) < 0) safe_copy(path, sizeof(path), raw);
     } else {
         if (arg[0] == '~') snprintf(raw, sizeof(raw), "%s%s", g_fu.lhome, arg + 1);
         else if ((isalpha((unsigned char)arg[0]) && arg[1] == ':') || (arg[0] == '\\' && arg[1] == '\\'))
@@ -3287,11 +3152,10 @@ static int filer_mouse(void) {
 static void search_mode(void) {
     int pi = g_fu.active;
     FilerPane *p = &g_panes[pi];
-    char before[256], before_name[512] = "", before_path[1024];
+    char before[256], before_name[512], before_path[1024];   // ESC で戻すための入る前の状態
     safe_copy(before, sizeof(before), p->filter);
     safe_copy(before_path, sizeof(before_path), p->path);
-    FilerEntry *e = pane_sel(p);
-    if (e) safe_copy(before_name, sizeof(before_name), e->name);
+    pane_sel_name(p, before_name, sizeof(before_name));
 
     g_fu.ins = 1;
     safe_copy(g_fu.query, sizeof(g_fu.query), p->filter);  // 今の絞り込みの続きから打つ
@@ -3309,13 +3173,12 @@ static void search_mode(void) {
             pending = (k == 'l') ? KEY_ENTER : k;
             continue;
         }
-        size_t len = strlen(g_fu.query);
         if (key == KEY_ESC) {
             if (strcmp(p->path, before_path) == 0) { pane_set_filter(p, before); pane_select_name(p, before_name); }
             else pane_set_filter(p, "");
             break;
         }
-        if (key == 6) break;                                   // Ctrl-f
+        if (key == CTRL('f')) break;
         if (key == KEY_HOTKEY || key == 0) { g_fu.quit = 1; break; }
         if (key == KEY_ENTER) {
             FilerEntry *c = pane_sel(p);
@@ -3326,28 +3189,18 @@ static void search_mode(void) {
             continue;
         }
         switch (key) {
-        case KEY_UP: case 16:                move_cursor(p, -1); continue;  // Ctrl-p
-        case KEY_DOWN: case 14: case KEY_TAB: move_cursor(p, +1); continue; // Ctrl-n
+        case KEY_UP: case CTRL('p'):                 move_cursor(p, -1); continue;
+        case KEY_DOWN: case CTRL('n'): case KEY_TAB: move_cursor(p, +1); continue;
         case KEY_PGDN: wheel_move(p, +g_fu.vis); continue;
         case KEY_PGUP: wheel_move(p, -g_fu.vis); continue;
         case KEY_RESIZE: wprint(CLEAR); continue;
-        case 21: len = 0; break;                                            // Ctrl-u
-        case 23: len = utf8_del_word(g_fu.query, len); break;               // Ctrl-w
-        case 8:  if (!len) continue; len = utf8_prev(g_fu.query, len); break;
-        case KEY_WCHAR: {
-            char u[8]; int un = utf8_put(g_key_wch, u);
-            if (len + un >= sizeof(g_fu.query)) continue;
-            memcpy(g_fu.query + len, u, un); len += un;
-            break;
+        default: break;
         }
-        default:
-            if (key < 32 || key >= 127 || len + 1 >= sizeof(g_fu.query)) continue;
-            g_fu.query[len++] = (char)key;
-            break;
-        }
-        g_fu.query[len] = '\0';
-        pane_set_filter(p, g_fu.query);
+        size_t cur = strlen(g_fu.query);   // カーソルは常に末尾
+        if (line_edit(g_fu.query, sizeof(g_fu.query), &cur, key) == LE_CHANGED)
+            pane_set_filter(p, g_fu.query);
     }
+
     g_key_raw = 0;
     g_fu.ins = 0;
     g_fu.query[0] = '\0';
@@ -3420,13 +3273,13 @@ static void filer_help(void) {
         out_begin();
         wprint(ESC "[?25l");
         move_xy(1, 1); wprint(C_HELP " sshftp filer - Help" RESET ESC "[K");
-        move_xy(2, 1); wprint(C_DIM); put_dashes(cols); wprint(RESET);
+        draw_rule(2, cols);
         for (int i = 0; i < h; i++) {
             move_xy(3 + i, 1);
             if (top + i < n) wprint_w(lines[top + i], cols - 1);
             wprint(ESC "[K");
         }
-        move_xy(rows - 1, 1); wprint(C_DIM); put_dashes(cols); wprint(RESET);
+        draw_rule(rows - 1, cols);
         move_xy(rows, 1); wprint(ESC "[2K");
         move_xy(rows, 2);
         wprint(C_DIM); wprint_w("j/k:Scroll  Space/PgDn/PgUp:Page  q/ESC:Close", cols - 3); wprint(RESET);
@@ -3435,8 +3288,8 @@ static void filer_help(void) {
         switch (key) {
         case 'j': case KEY_DOWN: top++; break;
         case 'k': case KEY_UP:   top--; break;
-        case ' ': case KEY_PGDN: case 6: top += h; break;
-        case KEY_PGUP: case 2:   top -= h; break;
+        case ' ': case KEY_PGDN: case CTRL('f'): top += h; break;
+        case KEY_PGUP: case CTRL('b'):           top -= h; break;
         case KEY_HOME: case 'g': top = 0; break;
         case KEY_END:  case 'G': top = n; break;
         case KEY_RESIZE: wprint(CLEAR); break;
@@ -3454,25 +3307,19 @@ static void filer_help(void) {
 
 // ===== ファイラーメインループ =================================
 static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
+    g_ses = session;
+    detect_dir_color();
+    while (!(g_sftp = libssh2_sftp_init(session)) && ssh_again()) Sleep(10);
+    if (!g_sftp) { wprint(C_ERR " SFTP init failed\r\n" RESET); Sleep(1500); return; }
     memset(&g_prog, 0, sizeof(g_prog));
     InitializeCriticalSection(&g_prog.cs);
-    detect_dir_color(session);
-
-    LIBSSH2_SFTP *sftp;
-    while (!(sftp = libssh2_sftp_init(session))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            { wprint(C_ERR " SFTP init failed\r\n" RESET); Sleep(1500); DeleteCriticalSection(&g_prog.cs); return; }
-        Sleep(10);
-    }
 
     static int inited = 0, last_active = 0;
     memset(&g_fu, 0, sizeof(g_fu));
-    g_fu.session = session; g_fu.sftp = sftp;
     g_fu.mouse = 1; g_fu.active = last_active;
     filer_layout();
-    DWORD hn = GetEnvironmentVariableA("USERPROFILE", g_fu.lhome, sizeof(g_fu.lhome));
-    if (hn == 0 || hn >= sizeof(g_fu.lhome)) safe_copy(g_fu.lhome, sizeof(g_fu.lhome), "C:\\");
-    if (remote_realpath(".", g_fu.rhome, sizeof(g_fu.rhome)) < 0)
+    get_user_home(g_fu.lhome, sizeof(g_fu.lhome));
+    if (r_realpath(".", g_fu.rhome, sizeof(g_fu.rhome)) < 0)
         snprintf(g_fu.rhome, sizeof(g_fu.rhome), "/home/%s", c->user);
 
     // 2 回目以降は前回の場所から（同じ接続の間）
@@ -3529,11 +3376,11 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
         case KEY_UP:   case 'k': move_cursor(p, -n); break;
         case KEY_DOWN: case 'j': move_cursor(p, +n); break;
         case KEY_ENTER: case 'l': case KEY_RIGHT: open_selected(); break;
-        case 8: case 'h': case KEY_LEFT: go_parent(); break;
-        case 4:  wheel_move(p, +g_fu.vis / 2); break;              // Ctrl-d
-        case 21: wheel_move(p, -g_fu.vis / 2); break;              // Ctrl-u
-        case KEY_PGDN: case 6: wheel_move(p, +g_fu.vis); break;    // Ctrl-f
-        case KEY_PGUP: case 2: wheel_move(p, -g_fu.vis); break;    // Ctrl-b
+        case KEY_BS: case 'h': case KEY_LEFT: go_parent(); break;
+        case CTRL('d'): wheel_move(p, +g_fu.vis / 2); break;
+        case CTRL('u'): wheel_move(p, -g_fu.vis / 2); break;
+        case KEY_PGDN: case CTRL('f'): wheel_move(p, +g_fu.vis); break;
+        case KEY_PGUP: case CTRL('b'): wheel_move(p, -g_fu.vis); break;
         case KEY_HOME: jump_cursor(p, 0); break;
         case KEY_END:  jump_cursor(p, p->count - 1); break;
         case KEY_TAB:  g_fu.active = 1 - g_fu.active; break;
@@ -3553,143 +3400,144 @@ static void run_filer(LIBSSH2_SESSION *session, Connection *c) {
         case 't': set_sort(2); break;
         case '.': toggle_hidden(); break;
         case 'm': toggle_mouse(); break;
-        case 'R': case 18: case KEY_F5: pane_reload(p); fmsg(0, "Reloaded"); break;  // Ctrl-R
+        case 'R': case CTRL('r'): case KEY_F5: pane_reload(p); fmsg(0, "Reloaded"); break;
         case '?': case KEY_F1: filer_help(); break;
         default: break;
         }
     }
     last_active = g_fu.active;
     FlushConsoleInputBuffer(g_hIn);  // 残ったマウスイベント等をシェルに持ち込まない
-    libssh2_sftp_shutdown(sftp);
+    int rc;
+    SSH_RETRY_CLEANUP(rc, libssh2_sftp_shutdown(g_sftp));   // EAGAIN のまま放ると SFTP のチャネルが残る
+    g_sftp = NULL;
     DeleteCriticalSection(&g_prog.cs);
     wprint(ESC "[?25h");
     if (use_alt) wprint(ESC "[?1049l");  // 通常シェル: 元画面を完全復元（vim 使用中は SIGWINCH で再描画）
 }
 
 // ===== SSH スレッド ===========================================
+// run_shell が作るスレッドが使う接続（スレッドはすべて run_shell の中で終わりを待つ）
+static LIBSSH2_SESSION *g_ssh_session;
+static LIBSSH2_CHANNEL *g_ssh_channel;
+static int              g_keepalive;   // keepalive 間隔（秒）。0 = 無効
 
-// サーバー出力からカーソルモードと代替スクリーン使用状況を追跡
+// buf の i バイト目から s が始まるか
+static int seq_at(const char *buf, int n, int i, const char *s) {
+    int l = (int)strlen(s);
+    return i + l <= n && memcmp(buf + i, s, l) == 0;
+}
+
+// サーバー出力から代替スクリーンの使用状況（ESC[?1049h/l・旧式の ESC[?47h/l）と
+// 自動折り返し（ESC[?7h/l）を追跡する
 static void scan_cursor_mode(const char *buf, int n) {
-    for (int i = 0; i < n - 4; i++) {
-        if ((unsigned char)buf[i] != 0x1b || buf[i+1] != '[' || buf[i+2] != '?') continue;
-        // ESC[?7h/l : 自動折り返し
-        if (buf[i+3] == '7' && i+4 < n) {
-            if (buf[i+4] == 'h') { g_autowrap_off = 0; continue; }
-            if (buf[i+4] == 'l') { g_autowrap_off = 1; continue; }
-        }
-        if (i + 7 >= n) continue;
-        // ESC[?1049h/l : 代替スクリーン（新）
-        if (buf[i+3]=='1' && buf[i+4]=='0' && buf[i+5]=='4' && buf[i+6]=='9') {
-            if (buf[i+7]=='h') { g_in_alt_screen=1; continue; }
-            if (buf[i+7]=='l') { g_in_alt_screen=0; g_cursor_needs_reset=1; continue; }
-        }
-        // ESC[?47h/l : 代替スクリーン（旧 vi 等）
-        if (buf[i+3]=='0' && buf[i+4]=='0' && buf[i+5]=='4' && buf[i+6]=='7') {
-            if (buf[i+7]=='h') { g_in_alt_screen=1; continue; }
-            if (buf[i+7]=='l') { g_in_alt_screen=0; g_cursor_needs_reset=1; continue; }
+    for (int i = 0; i < n; i++) {
+        if (buf[i] != '\x1b') continue;
+        if (seq_at(buf, n, i, ESC "[?1049h") || seq_at(buf, n, i, ESC "[?47h")) {
+            g_in_alt_screen = 1;
+        } else if (seq_at(buf, n, i, ESC "[?1049l") || seq_at(buf, n, i, ESC "[?47l")) {
+            g_in_alt_screen = 0;
+            g_cursor_needs_reset = 1;
+        } else if (seq_at(buf, n, i, ESC "[?7h")) {
+            g_autowrap_off = 0;
+        } else if (seq_at(buf, n, i, ESC "[?7l")) {
+            g_autowrap_off = 1;
         }
     }
 }
 
-static void send_pty_size(LIBSSH2_CHANNEL*, int, int);  // forward
+// PTY サイズを送る（リモートに SIGWINCH が届く）
+static void send_pty_size(int cols, int rows) {
+    int rc;
+    EnterCriticalSection(&g_ssh_cs);
+    SSH_RETRY(rc, libssh2_channel_request_pty_size(g_ssh_channel, cols, rows));
+    LeaveCriticalSection(&g_ssh_cs);
+}
 
-DWORD WINAPI recv_thread(LPVOID arg) {
-    RecvArgs *a = arg;
-    LIBSSH2_CHANNEL *ch = a->ch;
-    char host[256]; safe_copy(host, sizeof(host), a->host);
-    free(a);
-    char buf[4096]; int n;
-    while (g_running && !libssh2_channel_eof(ch)) {
+// サーバー → コンソール。ファイラー中は止まる（g_recv_paused で知らせる）
+static DWORD WINAPI recv_thread(LPVOID arg) {
+    (void)arg;
+    char buf[4096];
+    while (g_running && !libssh2_channel_eof(g_ssh_channel)) {
         if (g_filer_active) {
             SetEvent(g_recv_paused);
-            while (g_filer_active) Sleep(50);
+            while (g_filer_active && g_running) Sleep(50);
             ResetEvent(g_recv_paused);
             continue;
         }
         EnterCriticalSection(&g_ssh_cs);
-        n = libssh2_channel_read(ch, buf, sizeof(buf));
+        ssize_t n = libssh2_channel_read(g_ssh_channel, buf, sizeof(buf));
         LeaveCriticalSection(&g_ssh_cs);
-        if (n > 0) {
-            scan_cursor_mode(buf, n);
-            DWORD w; WriteConsoleA(g_hOut, buf, n, &w, NULL);
-            // vim 等の終了後にカーソルをデフォルト（点滅）に戻す
-            if (g_cursor_needs_reset) {
-                g_cursor_needs_reset = 0;
-                g_autowrap_off = 0;
-                // vim 等の終了後にカーソル形状・点滅・自動折り返しをデフォルトに戻す
-                WriteConsoleA(g_hOut, "\x1b[0 q\x1b[?7h", 10, &w, NULL);
-            }
-            // 代替スクリーン外で折り返しが無効のままになっていたら強制回復
-            if (!g_in_alt_screen && g_autowrap_off) {
-                g_autowrap_off = 0;
-                WriteConsoleA(g_hOut, "\x1b[?7h", 5, &w, NULL);
-            }
-        } else if (n == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        else break;
+        if (n == LIBSSH2_ERROR_EAGAIN) { Sleep(10); continue; }
+        if (n <= 0) break;
+        scan_cursor_mode(buf, (int)n);
+        wprint_n(buf, (size_t)n);
+        if (g_cursor_needs_reset) {   // vim 等の終了後: カーソル形状・点滅・自動折り返しを既定に戻す
+            g_cursor_needs_reset = 0;
+            g_autowrap_off = 0;
+            wprint(ESC "[0 q" ESC "[?7h");
+        }
+        if (!g_in_alt_screen && g_autowrap_off) {   // 代替スクリーン外で折り返しが無効のまま → 戻す
+            g_autowrap_off = 0;
+            wprint(ESC "[?7h");
+        }
     }
     g_running = 0;
-    (void)host;  // 終了メッセージは do_ssh() がスレッド終了後にまとめて表示する
     return 0;
 }
 
-// リサイズポーリング + keepalive スレッド（200ms）
-DWORD WINAPI resize_thread(LPVOID arg) {
-    ResizeArgs *ra = arg;
-    LIBSSH2_CHANNEL *ch      = ra->ch;
-    LIBSSH2_SESSION *session = ra->session;
-    int keepalive            = ra->keepalive;
-    free(ra);
+// 200ms ごとにコンソールのサイズ変化を PTY に伝え、keepalive を送る
+static DWORD WINAPI resize_thread(LPVOID arg) {
+    (void)arg;
     int pc = 0, pr = 0;
     get_console_size(&pc, &pr);
-    if (keepalive > 0)
-        libssh2_keepalive_config(session, 0, (unsigned)keepalive);
+    if (g_keepalive > 0) libssh2_keepalive_config(g_ssh_session, 0, (unsigned)g_keepalive);
     while (g_running) {
         Sleep(200);
         if (g_filer_active) continue;
-        int c, r; get_console_size(&c, &r);
-        if (c != pc || r != pr) { pc = c; pr = r; send_pty_size(ch, c, r); }
-        if (keepalive > 0) {
-            int next_sec = 0;
+        int c, r;
+        get_console_size(&c, &r);
+        if (c != pc || r != pr) { pc = c; pr = r; send_pty_size(c, r); }
+        if (g_keepalive > 0) {
+            int next_sec;
             EnterCriticalSection(&g_ssh_cs);
-            libssh2_keepalive_send(session, &next_sec);
+            libssh2_keepalive_send(g_ssh_session, &next_sec);
             LeaveCriticalSection(&g_ssh_cs);
         }
     }
     return 0;
 }
 
-DWORD WINAPI send_thread(LPVOID arg) {
-    LIBSSH2_CHANNEL *ch = arg;
-    // ReadFile（ANSI 読み取り）は入力 CP=65001 のとき conhost が非 ASCII を NUL に
-    // 化かすため、ReadConsoleW で UTF-16 のまま受けて自前で UTF-8 化する。
-    wchar_t wbuf[256]; wchar_t hi_surr = 0;
-    char buf[256 * 3 + 4]; DWORD nread, wread;
+// コンソール → サーバー。ReadFile（ANSI 読み取り）は入力 CP=65001 のとき conhost が非 ASCII を NUL に
+// 化かすため、ReadConsoleW で UTF-16 のまま受けて自前で UTF-8 化する。
+// ファイラーのホットキーを受けたら g_filer_event で知らせ、g_filer_done まで待つ
+static DWORD WINAPI send_thread(LPVOID arg) {
+    (void)arg;
+    wchar_t wbuf[256], hi = 0;   // hi: 読み取りの境目で分かれた上位サロゲート
+    char buf[256 * 3 + 4];
     while (g_running) {
-        if (!ReadConsoleW(g_hIn, wbuf, sizeof(wbuf)/sizeof(wbuf[0]), &wread, NULL) || wread == 0) {
-            if (g_running) continue;
-            break;
-        }
-        nread = (DWORD)utf16_to_utf8(wbuf, (int)wread, buf, &hi_surr);
-        if (nread == 0) continue;  // 上位サロゲートのみ受信 → 次の読み取りを待つ
-        // ファイラーホットキー（VT シーケンスで比較）
-        if ((int)nread == g_filer_seq_len &&
-            memcmp(buf, g_filer_seq, g_filer_seq_len) == 0) {
+        DWORD wn;
+        if (!ReadConsoleW(g_hIn, wbuf, 256, &wn, NULL) || wn == 0) continue;   // 終了時は CancelIoEx で抜ける
+        int n = utf16_to_utf8(wbuf, (int)wn, buf, &hi);
+        if (n == 0) continue;   // 上位サロゲートだけ → 次の読み取りを待つ
+        if (n == g_filer_seq_len && memcmp(buf, g_filer_seq, n) == 0) {
             g_filer_active = 1;
             SetEvent(g_filer_event);
-            WaitForSingleObject(g_filer_done, INFINITE);
+            WaitForSingleObject(g_filer_done, INFINITE);   // run_shell は終了時にも立てる
             continue;
         }
+        int ok = 1;
         EnterCriticalSection(&g_ssh_cs);
-        int sent = 0, rc;
-        while (sent < (int)nread) {
-            while ((rc = libssh2_channel_write(ch, buf+sent, nread-sent))
-                   == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-            if (rc < 0) { LeaveCriticalSection(&g_ssh_cs); g_running = 0; return 0; }
-            sent += rc;
+        for (int sent = 0; sent < n; ) {
+            ssize_t rc;
+            SSH_RETRY(rc, libssh2_channel_write(g_ssh_channel, buf + sent, n - sent));
+            if (rc < 0) { ok = 0; break; }
+            sent += (int)rc;
         }
         LeaveCriticalSection(&g_ssh_cs);
+        if (!ok) break;
     }
-    g_running = 0; return 0;
+    g_running = 0;
+    return 0;
 }
 
 // ===== TCP 接続 ===============================================
@@ -3709,12 +3557,83 @@ static SOCKET connect_tcp(const char *host, int port) {
 }
 
 // ===== SSH 接続メイン =========================================
-// PTY サイズを送って SIGWINCH を発生させる
-static void send_pty_size(LIBSSH2_CHANNEL *channel, int cols, int rows) {
-    EnterCriticalSection(&g_ssh_cs);
-    while (libssh2_channel_request_pty_size(channel, cols, rows)
-           == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    LeaveCriticalSection(&g_ssh_cs);
+// 認証。成功で 0。
+// まず "none" 認証を試す（パスワード不要なサーバーならここで終わる）。パスワード認証で未保存なら
+// 空パスワードを試し、失敗したときだけその場で入力させる（c は呼び出し側のコピーなので保存はされない）
+static int ssh_auth(LIBSSH2_SESSION *session, Connection *c) {
+    int rc;
+    while (!libssh2_userauth_list(session, c->user, (unsigned)strlen(c->user)) &&
+           libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+    if (libssh2_userauth_authenticated(session)) return 0;
+    if (c->auth_type == AUTH_PUBKEY) {
+        SSH_RETRY(rc, libssh2_userauth_publickey_fromfile(session, c->user, NULL, c->keyfile,
+                                                          c->passphrase[0] ? c->passphrase : NULL));
+        return rc;
+    }
+    SSH_RETRY(rc, libssh2_userauth_password(session, c->user, c->pass));
+    if (rc && !c->pass[0]) {
+        char prompt[400];
+        snprintf(prompt, sizeof(prompt), " %s@%s's password: ", c->user, c->host);
+        read_password(prompt, c->pass, sizeof(c->pass));
+        SSH_RETRY(rc, libssh2_userauth_password(session, c->user, c->pass));
+    }
+    return rc;
+}
+
+// シェルを動かし（F12 でファイラーも）、切断されたら戻る
+static void run_shell(LIBSSH2_SESSION *session, LIBSSH2_CHANNEL *channel, Connection *c) {
+    g_ssh_session = session;
+    g_ssh_channel = channel;
+    g_keepalive   = c->keepalive;
+    InitializeCriticalSection(&g_ssh_cs);
+    g_filer_event = CreateEvent(NULL, TRUE,  FALSE, NULL);
+    g_filer_done  = CreateEvent(NULL, FALSE, FALSE, NULL);
+    g_recv_paused = CreateEvent(NULL, TRUE,  FALSE, NULL);
+    g_running = 1;
+    g_filer_active = 0;
+    g_in_alt_screen = 0;
+    g_autowrap_off  = 0;
+    console_raw();
+
+    HANDLE threads[3] = {
+        CreateThread(NULL, 0, recv_thread,   NULL, 0, NULL),
+        CreateThread(NULL, 0, send_thread,   NULL, 0, NULL),
+        CreateThread(NULL, 0, resize_thread, NULL, 0, NULL),
+    };
+    while (threads[0] && threads[1] && threads[2]) {
+        HANDLE h[3] = { threads[0], threads[1], g_filer_event };
+        if (WaitForMultipleObjects(3, h, FALSE, INFINITE) != WAIT_OBJECT_0 + 2) break;  // 受信・送信が終わった = 切断
+
+        WaitForSingleObject(g_recv_paused, 500);
+        console_unraw();
+        EnterCriticalSection(&g_ssh_cs);   // ファイラー中は他のスレッドに libssh2 を触らせない
+        run_filer(session, c);
+        LeaveCriticalSection(&g_ssh_cs);
+        g_filer_active = 0;
+        g_in_alt_screen = 0;  // 再描画後はリセット（SIGWINCH でリモートが再設定する）
+        // vim 等に再描画させる: +1 してすぐ戻すことで SIGWINCH を 2 回送る
+        int cols, rows;
+        get_console_size(&cols, &rows);
+        send_pty_size(cols, rows + 1);
+        Sleep(80);
+        send_pty_size(cols, rows);
+        ResetEvent(g_filer_event);
+        console_raw();
+        SetEvent(g_filer_done);
+    }
+
+    g_running = 0;
+    SetEvent(g_filer_done);    // ホットキーと切断が重なったとき send_thread が待ったままにならないように
+    CancelIoEx(g_hIn, NULL);   // send_thread の ReadConsoleW を解除
+    for (int i = 0; i < 3; i++)
+        if (threads[i]) { WaitForSingleObject(threads[i], 3000); CloseHandle(threads[i]); }
+    CloseHandle(g_filer_event); CloseHandle(g_filer_done); CloseHandle(g_recv_paused);
+    DeleteCriticalSection(&g_ssh_cs);
+    // リモートが代替スクリーンのまま切れた場合（vim 中の切断等）は元画面に戻す
+    if (g_in_alt_screen) { wprint(ESC "[?1049l"); g_in_alt_screen = 0; }
+    // 属性・カーソル形状・表示・自動折り返しをデフォルトに戻す
+    wprint(RESET ESC "[0 q" ESC "[?25h" ESC "[?7h");
+    console_unraw();
 }
 
 static int do_ssh(Connection *c) {
@@ -3726,127 +3645,46 @@ static int do_ssh(Connection *c) {
     if (sock == INVALID_SOCKET) {
         wprint(C_ERR " TCP connect failed.\r\n" RESET); Sleep(1500); return -1;
     }
-
     LIBSSH2_SESSION *session = libssh2_session_init();
+    if (!session) {
+        closesocket(sock);
+        wprint(C_ERR " libssh2 init failed.\r\n" RESET); Sleep(1500); return -1;
+    }
     libssh2_session_set_blocking(session, 0);
 
-    int rc, disconnected = 0;
-    while ((rc = libssh2_session_handshake(session, (libssh2_socket_t)sock))
-           == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    if (rc) { wprint(C_ERR " Handshake failed.\r\n" RESET); Sleep(1500); goto fail_session; }
-
-    // まず "none" 認証を試す（パスワード不要なサーバーならここで認証完了）
-    char *methods;
-    while (!(methods = libssh2_userauth_list(session, c->user, (unsigned int)strlen(c->user)))
-           && libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-
-    if (libssh2_userauth_authenticated(session)) {
-        rc = 0;
-    } else if (c->auth_type == AUTH_PUBKEY) {
-        while ((rc = libssh2_userauth_publickey_fromfile(
-                    session, c->user, NULL, c->keyfile,
-                    c->passphrase[0] ? c->passphrase : NULL))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    } else {
-        // 未保存ならまず空パスワードを試し、失敗したときだけその場で入力
-        while ((rc = libssh2_userauth_password(session, c->user, c->pass))
-               == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        if (rc && !c->pass[0]) {
-            char prompt[320];
-            snprintf(prompt, sizeof(prompt), " %s@%s's password: ", c->user, c->host);
-            readline_field(prompt, c->pass, sizeof(c->pass), 1);
-            while ((rc = libssh2_userauth_password(session, c->user, c->pass))
-                   == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-        }
-    }
-    if (rc) { wprint(C_ERR " Authentication failed.\r\n" RESET); Sleep(1500); goto fail_session; }
-
     LIBSSH2_CHANNEL *channel = NULL;
-    while (!(channel = libssh2_channel_open_session(session))) {
-        if (libssh2_session_last_error(session, NULL, NULL, 0) != LIBSSH2_ERROR_EAGAIN)
-            goto fail_session;
-        Sleep(10);
+    const char *err = NULL;
+    int rc;
+    SSH_RETRY(rc, libssh2_session_handshake(session, (libssh2_socket_t)sock));
+    if (rc) err = "Handshake failed.";
+    else if (ssh_auth(session, c)) err = "Authentication failed.";
+    else {
+        while (!(channel = libssh2_channel_open_session(session)) &&
+               libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
+        if (!channel) err = "Could not open a channel.";
     }
-
-    int cols, rows; get_console_size(&cols, &rows);
-    while ((rc = libssh2_channel_request_pty_ex(channel, "xterm-256color", 14,
-            NULL, 0, cols, rows, 0, 0)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    if (rc) goto fail_channel;
-    while ((rc = libssh2_channel_shell(channel)) == LIBSSH2_ERROR_EAGAIN) Sleep(10);
-    if (rc) goto fail_channel;
-
-    InitializeCriticalSection(&g_ssh_cs);
-    g_filer_event = CreateEvent(NULL, TRUE,  FALSE, NULL);
-    g_filer_done  = CreateEvent(NULL, FALSE, FALSE, NULL);
-    g_recv_paused = CreateEvent(NULL, TRUE,  FALSE, NULL);
-
-    g_running = 1;
-    g_in_alt_screen = 0;
-    g_autowrap_off  = 0;
-    wprint(ESC "[?7h");  // 接続開始時に自動折り返しを明示的に有効化
-    console_raw();
-
-    HANDLE threads[3];
-    RecvArgs *ra = malloc(sizeof(RecvArgs));
-    ra->ch = channel; safe_copy(ra->host, sizeof(ra->host), c->host);
-    ResizeArgs *rza = malloc(sizeof(ResizeArgs));
-    rza->ch = channel; rza->session = session; rza->keepalive = c->keepalive;
-    threads[0] = CreateThread(NULL, 0, recv_thread,   ra,      0, NULL);
-    threads[1] = CreateThread(NULL, 0, send_thread,   channel, 0, NULL);
-    threads[2] = CreateThread(NULL, 0, resize_thread, rza,     0, NULL);
-
-    while (1) {
-        HANDLE handles[3] = {threads[0], threads[1], g_filer_event};
-        if (WaitForMultipleObjects(3, handles, FALSE, INFINITE) != WAIT_OBJECT_0 + 2) break;
-
-        WaitForSingleObject(g_recv_paused, 500);
-        console_unraw();
-        // ENABLE_MOUSE_INPUT: ファイラーでマウス操作を受ける
-        // ENABLE_EXTENDED_FLAGS かつ QUICK_EDIT なし: 簡易編集（クリックで範囲選択）を止めてクリックをアプリへ
-        SetConsoleMode(g_hIn, ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS |
-                              ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT);
-        run_filer(session, c);
-        g_filer_active = 0;
-        g_in_alt_screen = 0;  // 再描画後はリセット（SIGWINCH でリモートが再設定する）
-        // vim 等に再描画させる: +1 してすぐ戻すことで SIGWINCH を 2 回送る
+    if (!err) {
+        int cols, rows;
         get_console_size(&cols, &rows);
-        send_pty_size(channel, cols, rows + 1);
-        Sleep(80);
-        send_pty_size(channel, cols, rows);
-        ResetEvent(g_filer_event);
-        console_raw();
-        SetEvent(g_filer_done);
+        SSH_RETRY(rc, libssh2_channel_request_pty_ex(channel, "xterm-256color", 14,
+                                                     NULL, 0, cols, rows, 0, 0));
+        if (rc == 0) SSH_RETRY(rc, libssh2_channel_shell(channel));
+        if (rc) err = "Could not start the shell.";
     }
 
-    g_running = 0;
-    CancelIoEx(g_hIn, NULL);  // send_thread の ReadConsoleW を解除
-    WaitForSingleObject(threads[0], 3000);
-    WaitForSingleObject(threads[1], 3000);
-    WaitForSingleObject(threads[2], 1000);
-    CloseHandle(threads[0]); CloseHandle(threads[1]); CloseHandle(threads[2]);
-    CloseHandle(g_filer_event); CloseHandle(g_filer_done); CloseHandle(g_recv_paused);
-    DeleteCriticalSection(&g_ssh_cs);
-    // リモートが代替スクリーンのまま切れた場合（vim 中の切断等）は元画面に戻す
-    if (g_in_alt_screen) { wprint(ESC "[?1049l"); g_in_alt_screen = 0; }
-    // 属性・カーソル形状・表示・自動折り返しをデフォルトに戻す
-    wprint(RESET ESC "[0 q" ESC "[?25h" ESC "[?7h");
-    console_unraw();
-    disconnected = 1;
+    if (err) { wprintf2(C_ERR " %s\r\n" RESET, err); Sleep(1500); }
+    else run_shell(session, channel, c);
 
-fail_channel:
-    libssh2_channel_send_eof(channel);
-    libssh2_channel_wait_closed(channel);
-    libssh2_channel_free(channel);
-fail_session:
-    libssh2_session_disconnect(session, "Normal Shutdown");
-    libssh2_session_free(session);
+    // 後片付け（非ブロッキングなので EAGAIN の間は呼び直す。放ると解放されずに残る）
+    if (channel) channel_close_free(channel);
+    SSH_RETRY_CLEANUP(rc, libssh2_session_disconnect(session, "Normal Shutdown"));
+    SSH_RETRY_CLEANUP(rc, libssh2_session_free(session));
     closesocket(sock);
-    if (disconnected) {
-        // sshftp に制御が戻った（＝終了した）ことが一目で分かるよう色付きで表示
-        wprintf2("\r\n" C_YEL "[sshftp] Connection to %s@%s:%d closed." RESET "\r\n"
-                 C_YEL "[sshftp] Exited." RESET "\r\n",
-                 c->user, c->host, c->port);
-    }
+    if (err) return -1;
+    // sshftp に制御が戻った（＝終了した）ことが一目で分かるよう色付きで表示
+    wprintf2("\r\n" C_YEL "[sshftp] Connection to %s@%s:%d closed." RESET "\r\n"
+             C_YEL "[sshftp] Exited." RESET "\r\n",
+             c->user, c->host, c->port);
     return 0;
 }
 
