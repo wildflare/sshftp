@@ -17,6 +17,21 @@ static CRITICAL_SECTION g_ssh_cs;
 static LIBSSH2_SESSION *g_ssh_session;
 static LIBSSH2_CHANNEL *g_ssh_channel;
 static int              g_keepalive;   // keepalive 間隔（秒）。0 = 無効
+static SOCKET           g_sock = INVALID_SOCKET;
+
+// libssh2 が EAGAIN を返したとき、ソケットが読める / 書けるようになるまで待つ（最大 10ms）。
+// 一律 Sleep(10) だと 1 往復ごとに 10ms 以上止まり、転送が遅くなる
+void ssh_wait(void) {
+    int dir = (g_ssh_session && g_sock != INVALID_SOCKET)
+              ? libssh2_session_block_directions(g_ssh_session) : 0;
+    if (!dir) { Sleep(1); return; }
+    fd_set rf, wf;
+    FD_ZERO(&rf); FD_ZERO(&wf);
+    if (dir & LIBSSH2_SESSION_BLOCK_INBOUND)  FD_SET(g_sock, &rf);
+    if (dir & LIBSSH2_SESSION_BLOCK_OUTBOUND) FD_SET(g_sock, &wf);
+    struct timeval tv = { 0, 10000 };
+    select(0, &rf, &wf, NULL, &tv);
+}
 
 // buf の i バイト目から s が始まるか
 static int seq_at(const char *buf, int n, int i, const char *s) {
@@ -150,7 +165,14 @@ static SOCKET connect_tcp(const char *host, int port) {
         if (connect(sock, rp->ai_addr, (int)rp->ai_addrlen) == 0) break;
         closesocket(sock); sock = INVALID_SOCKET;
     }
-    freeaddrinfo(res); return sock;
+    freeaddrinfo(res);
+    if (sock != INVALID_SOCKET) {
+        // Nagle を切る: SFTP の小さな要求（読み出し依頼など）が溜め置かれず、すぐ出る。
+        // 受信バッファは触らない（Windows の自動調整に任せる。固定すると調整が止まる）
+        int one = 1;
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
+    }
+    return sock;
 }
 
 // ===== SSH 接続メイン =========================================
@@ -248,6 +270,8 @@ int do_ssh(Connection *c) {
         wprint(C_ERR " libssh2 init failed.\r\n" RESET); Sleep(1500); return -1;
     }
     libssh2_session_set_blocking(session, 0);
+    g_ssh_session = session;   // ssh_wait() が使う
+    g_sock = sock;
 
     LIBSSH2_CHANNEL *channel = NULL;
     const char *err = NULL;
@@ -276,6 +300,8 @@ int do_ssh(Connection *c) {
     if (channel) channel_close_free(channel);
     SSH_RETRY_CLEANUP(rc, libssh2_session_disconnect(session, "Normal Shutdown"));
     SSH_RETRY_CLEANUP(rc, libssh2_session_free(session));
+    g_ssh_session = NULL;
+    g_sock = INVALID_SOCKET;
     closesocket(sock);
     if (err) return -1;
     // sshftp に制御が戻った（＝終了した）ことが一目で分かるよう色付きで表示

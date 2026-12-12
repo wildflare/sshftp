@@ -33,8 +33,10 @@
     (LIBSSH2_SFTP_S_IRWXU | LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IXGRP | \
      LIBSSH2_SFTP_S_IROTH | LIBSSH2_SFTP_S_IXOTH)
 
-// libssh2 の呼び出し call を、EAGAIN（非ブロッキングでまだ終わっていない）の間 10ms おきに繰り返し、結果を rc に入れる
-#define SSH_RETRY(rc, call) while (((rc) = (call)) == LIBSSH2_ERROR_EAGAIN) Sleep(10)
+// libssh2 の呼び出し call を、EAGAIN（非ブロッキングでまだ終わっていない）の間、ソケットが動くのを待って
+// （ssh_wait。最大 10ms）繰り返し、結果を rc に入れる
+void ssh_wait(void);
+#define SSH_RETRY(rc, call) while (((rc) = (call)) == LIBSSH2_ERROR_EAGAIN) ssh_wait()
 // 後片付け（close・free・disconnect）用の SSH_RETRY。相手が応えないときに終了処理で固まらないよう 3 秒で諦める
 #define SSH_RETRY_CLEANUP(rc, call) \
     for (int retry_ = 0; ((rc) = (call)) == LIBSSH2_ERROR_EAGAIN && retry_ < 300; retry_++) Sleep(10)
@@ -250,11 +252,14 @@ void path_join(int remote, const char *dir, const char *name, char *out, size_t 
 int path_parent(int remote, const char *path, char *parent, size_t psz, char *name, size_t nsz);
 int ssh_again(void);
 int r_realpath(const char *in, char *out, size_t sz);
+int r_shell_cwd(char *out, size_t sz);
 int list_local(FilerPane *p);
 int list_remote(FilerPane *p);
 int fs_mkdir(int remote, const char *path);
 void channel_close_free(LIBSSH2_CHANNEL *ch);
 void detect_dir_color(void);
+extern char g_fs_err[600];           // fs_* で最初に失敗した理由（"理由 (local: パス)"）
+void fs_err_clear(void);
 int fs_stat(int remote, const char *path, int *is_dir);
 int fs_delete(int remote, const char *path, int is_dir, int is_link);
 int fs_copy(int sr, const char *src, int dr, const char *dst, int is_dir);

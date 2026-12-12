@@ -3,7 +3,7 @@ WINDRES = windres
 TARGET  = sshftp.exe
 CFLAGS  = -Wall -O2
 LIBS    = -Wl,-Bstatic -lssh2 -lssl -lcrypto -lz \
-          -Wl,-Bdynamic -lws2_32 -lgdi32 -lcrypt32 -lbcrypt \
+          -Wl,-Bdynamic -lws2_32 -lgdi32 -lcrypt32 -lbcrypt -lshell32 -lole32 \
           -static-libgcc
 SRCS    = main.c util.c manager.c editor.c sftp_fs.c filer_view.c filer.c ssh.c
 OBJS    = $(SRCS:.c=.o)

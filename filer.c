@@ -5,7 +5,9 @@
 typedef struct {
     volatile int   active;       // 0=停止, 1=回転中
     volatile int   rows;         // ステータス行
-    volatile LONGLONG bytes;     // 転送済みバイト数（atomic 加算用）
+    volatile LONGLONG bytes;     // いまの項目の転送済みバイト数（atomic 加算用）
+    volatile LONGLONG total;     // 全体の転送済みバイト数（速度・結果表示用）
+    ULONGLONG      t0;           // 開始時刻（GetTickCount64）
     char           label[256];   // 表示ラベル（操作+ファイル名）
     HANDLE         thread;
     CRITICAL_SECTION cs;
@@ -22,13 +24,19 @@ static DWORD WINAPI progress_thread(LPVOID arg) {
         Sleep(120);
         EnterCriticalSection(&g_prog.cs);
         if (!g_prog.active) { LeaveCriticalSection(&g_prog.cs); break; }
-        LONGLONG b = g_prog.bytes;
+        LONGLONG b = g_prog.bytes, tot = g_prog.total;
+        ULONGLONG ms = GetTickCount64() - g_prog.t0;
         char lbl[256]; safe_copy(lbl, sizeof(lbl), g_prog.label);
         int rows = g_prog.rows;
         LeaveCriticalSection(&g_prog.cs);
 
-        char bstr[32] = "";
-        if (b > 0) { bstr[0] = ' '; bstr[1] = ' '; fmt_size((uint64_t)b, bstr + 2, sizeof(bstr) - 2); }
+        char bstr[80] = "";
+        if (b > 0) {
+            char bs[32], rs[32] = "";
+            fmt_size((uint64_t)b, bs, sizeof(bs));
+            if (ms >= 500 && tot > 0) fmt_size((uint64_t)(tot * 1000 / (LONGLONG)ms), rs, sizeof(rs));
+            snprintf(bstr, sizeof(bstr), "  %s%s%s%s", bs, rs[0] ? "  " : "", rs, rs[0] ? "/s" : "");
+        }
         wprintf2(ESC "[%d;1H" ESC "[2K" C_YEL " %s %s%s" RESET, rows, frames[fi], lbl, bstr);
         fi = (fi + 1) % 4;
     }
@@ -40,6 +48,8 @@ static void progress_start(int rows, const char *label) {
     g_prog.active = 1;
     g_prog.rows   = rows;
     g_prog.bytes  = 0;
+    g_prog.total  = 0;
+    g_prog.t0     = GetTickCount64();
     safe_copy(g_prog.label, sizeof(g_prog.label), label);
     LeaveCriticalSection(&g_prog.cs);
     g_prog.thread = CreateThread(NULL, 0, progress_thread, NULL, 0, NULL);
@@ -54,6 +64,7 @@ static void progress_set_label(const char *label) {
 
 void progress_add_bytes(LONGLONG n) {
     InterlockedExchangeAdd64(&g_prog.bytes, n);
+    InterlockedExchangeAdd64(&g_prog.total, n);
 }
 
 static void progress_stop(void) {
@@ -328,8 +339,10 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
     filer_draw();  // ダイアログを消す
 
     int done = 0, failed = nbad, skipped = 0, started = 0;
+    static char why[FILER_MAX][160];   // 失敗の理由（結果のダイアログ用）
     for (int i = 0; i < n; i++) {
-        if (bad[i]) continue;
+        why[i][0] = '\0';
+        if (bad[i]) { safe_copy(why[i], sizeof(why[i]), "Cannot copy a folder into itself"); continue; }
         if (exists[i] && mode == 's') { skipped++; continue; }
         FilerEntry *e = items[i];
         char src[1600], dst[1600], lbl[320];
@@ -346,9 +359,11 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
                 fs_delete(dr, dst, ddir, 0);
         }
         int rc;
+        fs_err_clear();
         if (cut && sr == dr) {
             rc = fs_rename(dr, src, dst);
             if (rc != 0 && !dr) {  // 別ドライブのフォルダなど: コピーしてから消す
+                fs_err_clear();
                 rc = fs_copy(sr, src, dr, dst, e->is_dir);
                 if (rc == 0) rc = fs_delete(sr, src, e->is_dir, e->is_link);
             }
@@ -356,8 +371,11 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
             rc = fs_copy(sr, src, dr, dst, e->is_dir);
             if (rc == 0 && cut) rc = fs_delete(sr, src, e->is_dir, e->is_link);
         }
-        if (rc == 0) { done++; okd[i] = 1; } else failed++;
+        if (rc == 0) { done++; okd[i] = 1; }
+        else { failed++; safe_copy(why[i], sizeof(why[i]), g_fs_err[0] ? g_fs_err : "Failed"); }
     }
+    LONGLONG total = g_prog.total;
+    ULONGLONG ms = started ? GetTickCount64() - g_prog.t0 : 0;
     if (started) progress_stop();
 
     int first = -1;
@@ -376,6 +394,43 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
     if (skipped) snprintf(sk, sizeof(sk), ", %d skipped", skipped);
     if (failed) fmsg(1, "%s: %d done, %d failed%s", verb, done, failed, sk);
     else        fmsg(0, "%s %d item%s%s", cut ? "Moved" : "Copied", done, done == 1 ? "" : "s", sk);
+
+    // 結果のダイアログ（件数・量・時間・速度、失敗があればその項目と理由）
+    filer_draw();
+    dl.n = 0;
+    char ts[32], amt[96] = "";
+    fmt_size((uint64_t)total, ts, sizeof(ts));
+    if (total > 0) {
+        char rs[32];
+        fmt_size((uint64_t)(ms ? total * 1000 / (LONGLONG)ms : total), rs, sizeof(rs));
+        snprintf(amt, sizeof(amt), "  (%s in %.1fs, %s/s)", ts, ms / 1000.0, rs);
+    }
+    dlg_add(&dl, "%s %d of %d item%s%s", cut ? "Moved" : "Copied", done, n, n == 1 ? "" : "s", amt);
+    if (skipped) dlg_add(&dl, "Skipped %d existing item%s", skipped, skipped == 1 ? "" : "s");
+    dlg_add(&dl, "");
+    dlg_add(&dl, "From: [%s] %.1000s", sr ? "Remote" : "Local", clip->dir);
+    dlg_add(&dl, "To:   [%s] %.1000s", dr ? "Remote" : "Local", p->path);
+    if (failed) {
+        dlg_add(&dl, "");
+        dlg_add(&dl, "!! %d failed:", failed);
+        // 1 件 2 行（名前・理由）。画面とダイアログの行数に収まるぶんだけ
+        int room = g_fu.rows - 5 - dl.n - 1;
+        if (room > DLG_MAX_LINES - dl.n - 1) room = DLG_MAX_LINES - dl.n - 1;
+        int shown = 0, left = failed;
+        for (int i = 0; i < n && left > 0; i++) {
+            if (!why[i][0]) continue;
+            if ((shown + 1) * 2 > room) break;
+            dlg_add(&dl, "  %.400s%s", items[i]->name, items[i]->is_dir ? "/" : "");
+            dlg_add(&dl, "    %s", why[i]);
+            shown++; left--;
+        }
+        if (left > 0) dlg_add(&dl, "  ... and %d more", left);
+    }
+    static const char *const okb[] = { "[O]K" };
+    static const int okk[] = { 'o' };
+    const char *title = failed ? (done ? "Finished with errors" : "Failed")
+                               : (cut ? "Move complete" : "Copy complete");
+    choose_dialog(g_fu.cols, g_fu.rows, failed ? C_ERR : C_OK, title, dl.ptr, dl.n, okb, okk, 1, 'o', 'o');
     return 1;
 }
 
@@ -704,7 +759,7 @@ static void search_mode(void) {
 void run_filer(LIBSSH2_SESSION *session, Connection *c) {
     g_ses = session;
     detect_dir_color();
-    while (!(g_sftp = libssh2_sftp_init(session)) && ssh_again()) Sleep(10);
+    while (!(g_sftp = libssh2_sftp_init(session)) && ssh_again()) ssh_wait();
     if (!g_sftp) { wprint(C_ERR " SFTP init failed\r\n" RESET); Sleep(1500); return; }
     memset(&g_prog, 0, sizeof(g_prog));
     InitializeCriticalSection(&g_prog.cs);
@@ -717,11 +772,13 @@ void run_filer(LIBSSH2_SESSION *session, Connection *c) {
     if (r_realpath(".", g_fu.rhome, sizeof(g_fu.rhome)) < 0)
         snprintf(g_fu.rhome, sizeof(g_fu.rhome), "/home/%s", c->user);
 
+    // 初回: ローカルはダウンロードフォルダ、リモートはシェルのいまのフォルダ（取れなければホーム）。
     // 2 回目以降は前回の場所から（同じ接続の間）
     if (!inited) {
         memset(g_panes, 0, sizeof(g_panes));
         init_local_path(g_panes[0].path, sizeof(g_panes[0].path));
-        safe_copy(g_panes[1].path, sizeof(g_panes[1].path), g_fu.rhome);
+        if (r_shell_cwd(g_panes[1].path, sizeof(g_panes[1].path)) < 0)
+            safe_copy(g_panes[1].path, sizeof(g_panes[1].path), g_fu.rhome);
         inited = 1;
     }
     g_panes[0].is_remote = 0;
@@ -730,7 +787,12 @@ void run_filer(LIBSSH2_SESSION *session, Connection *c) {
         safe_copy(g_panes[0].path, sizeof(g_panes[0].path), g_fu.lhome);
         pane_list(&g_panes[0], 0);
     }
-    if (pane_list(&g_panes[1], 1) < 0) {
+    int rok = pane_list(&g_panes[1], 1) >= 0;
+    if (!rok && strcmp(g_panes[1].path, g_fu.rhome) != 0) {   // 開けなければホーム、それも駄目なら "/"
+        safe_copy(g_panes[1].path, sizeof(g_panes[1].path), g_fu.rhome);
+        rok = pane_list(&g_panes[1], 1) >= 0;
+    }
+    if (!rok) {
         safe_copy(g_panes[1].path, sizeof(g_panes[1].path), "/");
         pane_list(&g_panes[1], 0);
     }

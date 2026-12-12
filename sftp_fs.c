@@ -1,5 +1,6 @@
 // sftp_fs.c - ローカル / リモート（SFTP）のファイル操作・一覧の読み込み・転送
 #include "sshftp.h"
+#include <shlobj.h>
 
 // ===== 接続・共通 =============================================
 LIBSSH2_SESSION *g_ses;    // ファイラーが使う接続（run_filer が設定する）
@@ -19,17 +20,22 @@ void get_user_home(char *out, size_t size) {
     if (n == 0 || n >= size) safe_copy(out, size, "C:\\");
 }
 
-// ローカルペインの初期ディレクトリ: カレントディレクトリ。
-// 取れないときと Windows ディレクトリ配下（System32 等）のときは %USERPROFILE%
-// （ショートカット・管理者 PowerShell から起動すると System32 になるため）
+// ローカルペインの初期ディレクトリ: ダウンロードフォルダ（場所を移していてもそこ）。
+// 取れないときは %USERPROFILE%\Downloads、それも無ければ %USERPROFILE%
 void init_local_path(char *out, size_t size) {
-    char cwd[MAX_PATH] = "", windir[MAX_PATH] = "";
-    DWORD n = GetCurrentDirectoryA(sizeof(cwd), cwd);
-    UINT w = GetWindowsDirectoryA(windir, sizeof(windir));
-    if (n == 0 || n >= sizeof(cwd) || (w > 0 && _strnicmp(cwd, windir, w) == 0))
-        get_user_home(out, size);
-    else
-        safe_copy(out, size, cwd);
+    static const GUID dl_id =   // FOLDERID_Downloads（-luuid を足さないよう自前で持つ）
+        {0x374de290, 0x123f, 0x4565, {0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b}};
+    PWSTR w = NULL;
+    int ok = 0;
+    if (SUCCEEDED(SHGetKnownFolderPath(&dl_id, 0, NULL, &w)))
+        ok = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)size, NULL, NULL) > 0;
+    CoTaskMemFree(w);
+    if (ok) return;
+    char home[MAX_PATH], dl[PATHBUF];
+    get_user_home(home, sizeof(home));
+    path_join(0, home, "Downloads", dl, sizeof(dl));
+    DWORD a = GetFileAttributesA(dl);
+    safe_copy(out, size, (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) ? dl : home);
 }
 
 // ===== パス ===================================================
@@ -79,12 +85,12 @@ int ssh_again(void) { return libssh2_session_last_errno(g_ses) == LIBSSH2_ERROR_
 
 static LIBSSH2_SFTP_HANDLE *r_open(const char *path, unsigned long flags, long mode) {
     LIBSSH2_SFTP_HANDLE *h;
-    while (!(h = libssh2_sftp_open(g_sftp, path, flags, mode)) && ssh_again()) Sleep(10);
+    while (!(h = libssh2_sftp_open(g_sftp, path, flags, mode)) && ssh_again()) ssh_wait();
     return h;
 }
 static LIBSSH2_SFTP_HANDLE *r_opendir(const char *path) {
     LIBSSH2_SFTP_HANDLE *h;
-    while (!(h = libssh2_sftp_opendir(g_sftp, path)) && ssh_again()) Sleep(10);
+    while (!(h = libssh2_sftp_opendir(g_sftp, path)) && ssh_again()) ssh_wait();
     return h;
 }
 // ファイル・フォルダのハンドルを閉じる（EAGAIN のまま放ると閉じられずに残る）
@@ -106,10 +112,112 @@ static int r_rmdir(const char *path) {
 static int r_rename(const char *src, const char *dst) {
     int rc; SSH_RETRY(rc, libssh2_sftp_rename(g_sftp, src, dst)); return rc;
 }
+// ===== 失敗の理由 ==============================================
+// 転送・削除などで最初に起きた失敗の理由（"理由 (local: パス)"）。呼び出し側が fs_err_clear() してから使う
+char g_fs_err[600];
+void fs_err_clear(void) { g_fs_err[0] = '\0'; }
+
+static const char *sftp_status_text(unsigned long st) {
+    switch (st) {
+    case LIBSSH2_FX_EOF:                  return "Unexpected end of file";
+    case LIBSSH2_FX_NO_SUCH_FILE:         return "No such file";
+    case LIBSSH2_FX_PERMISSION_DENIED:    return "Permission denied";
+    case LIBSSH2_FX_FAILURE:              return "Failure (e.g. folder not empty, or already exists)";
+    case LIBSSH2_FX_BAD_MESSAGE:          return "Bad message";
+    case LIBSSH2_FX_NO_CONNECTION:        return "No connection";
+    case LIBSSH2_FX_CONNECTION_LOST:      return "Connection lost";
+    case LIBSSH2_FX_OP_UNSUPPORTED:       return "Operation not supported";
+    case LIBSSH2_FX_INVALID_HANDLE:       return "Invalid handle";
+    case LIBSSH2_FX_NO_SUCH_PATH:         return "No such path";
+    case LIBSSH2_FX_FILE_ALREADY_EXISTS:  return "File already exists";
+    case LIBSSH2_FX_WRITE_PROTECT:        return "Write protected";
+    case LIBSSH2_FX_NO_MEDIA:             return "No media";
+    case LIBSSH2_FX_NO_SPACE_ON_FILESYSTEM: return "No space left on device";
+    case LIBSSH2_FX_QUOTA_EXCEEDED:       return "Quota exceeded";
+    case LIBSSH2_FX_UNKNOWN_PRINCIPAL:    return "Unknown principal";
+    case LIBSSH2_FX_LOCK_CONFLICT:        return "Lock conflict";
+    case LIBSSH2_FX_DIR_NOT_EMPTY:        return "Folder not empty";
+    case LIBSSH2_FX_NOT_A_DIRECTORY:      return "Not a folder";
+    case LIBSSH2_FX_INVALID_FILENAME:     return "Invalid file name";
+    case LIBSSH2_FX_LINK_LOOP:            return "Too many symbolic links";
+    }
+    return "SFTP error";
+}
+
+// リモートの失敗を記録する（すでに理由があれば何もしない）
+static void fail_remote(const char *path) {
+    if (g_fs_err[0]) return;
+    char why[256];
+    if (libssh2_session_last_errno(g_ses) == LIBSSH2_ERROR_SFTP_PROTOCOL) {
+        safe_copy(why, sizeof(why), sftp_status_text(libssh2_sftp_last_error(g_sftp)));
+    } else {
+        char *m = NULL;
+        libssh2_session_last_error(g_ses, &m, NULL, 0);
+        safe_copy(why, sizeof(why), (m && *m) ? m : "SFTP error");
+    }
+    snprintf(g_fs_err, sizeof(g_fs_err), "%s (remote: %.300s)", why, path);
+}
+
+// ローカルの失敗を記録する（GetLastError の説明。英語が無ければ既定の言語）
+static void fail_local(const char *path) {
+    if (g_fs_err[0]) return;
+    DWORD e = GetLastError();
+    char why[256];
+    DWORD fl = FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+    DWORD n = FormatMessageA(fl, NULL, e, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), why, sizeof(why), NULL);
+    if (!n) n = FormatMessageA(fl, NULL, e, 0, why, sizeof(why), NULL);
+    if (!n) n = (DWORD)snprintf(why, sizeof(why), "Windows error %lu", e);
+    while (n && (why[n-1] == '\n' || why[n-1] == '\r' || why[n-1] == ' ' || why[n-1] == '.')) why[--n] = '\0';
+    snprintf(g_fs_err, sizeof(g_fs_err), "%s (local: %.300s)", why, path);
+}
+
 int r_realpath(const char *in, char *out, size_t sz) {
     int rc; SSH_RETRY(rc, libssh2_sftp_realpath(g_sftp, in, out, (unsigned)sz - 1));
     if (rc <= 0) return -1;
     out[rc < (int)sz ? rc : (int)sz - 1] = '\0';
+    return 0;
+}
+
+// シェルのいまのフォルダ（Linux の /proc から）。別の exec チャンネルで、この接続の sshd
+// （自分から親を辿って最初の sshd* / dropbear*）の子のうち、標準入力が端末のもの＝シェルの cwd を読む。
+// ログインシェルが fish などでも動くよう sh -c で包む。取れなければ -1
+int r_shell_cwd(char *out, size_t sz) {
+    static const char cmd[] =
+        "sh -c '"
+        "p=$$; "
+        "while [ \"$p\" -gt 1 ]; do "
+          "case $(cat /proc/$p/comm 2>/dev/null) in sshd*|dropbear*) break;; esac; "
+          "p=$(sed -n \"s/^PPid:[[:space:]]*//p\" /proc/$p/status 2>/dev/null); "
+          "[ -n \"$p\" ] || exit 1; "
+        "done; "
+        "[ \"$p\" -gt 1 ] || exit 1; "
+        "for f in $(grep -l \"^PPid:[[:space:]]*$p\\$\" /proc/[0-9]*/status 2>/dev/null); do "
+          "d=${f%/status}; "
+          "case $(readlink $d/fd/0 2>/dev/null) in /dev/pts/*|/dev/tty*) readlink $d/cwd && exit 0;; esac; "
+        "done; exit 1'";
+    LIBSSH2_CHANNEL *ch;
+    while (!(ch = libssh2_channel_open_session(g_ses)) && ssh_again()) ssh_wait();
+    if (!ch) return -1;
+    char buf[PATHBUF];
+    size_t len = 0;
+    int rc;
+    SSH_RETRY(rc, libssh2_channel_exec(ch, cmd));
+    if (rc == 0) {
+        DWORD t0 = GetTickCount();
+        while (len < sizeof(buf) - 1) {
+            ssize_t n = libssh2_channel_read(ch, buf + len, sizeof(buf) - 1 - len);
+            if (n > 0) { len += (size_t)n; continue; }
+            if (n != LIBSSH2_ERROR_EAGAIN || libssh2_channel_eof(ch)) break;   // 0 は終わり
+            if (GetTickCount() - t0 > 3000) break;                            // 応えなければ諦める
+            ssh_wait();
+        }
+    }
+    SSH_RETRY_CLEANUP(rc, libssh2_channel_close(ch));
+    SSH_RETRY_CLEANUP(rc, libssh2_channel_free(ch));
+    buf[len] = '\0';
+    while (len && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
+    if (len == 0 || buf[0] != '/' || strchr(buf, '\n')) return -1;
+    safe_copy(out, sz, buf);
     return 0;
 }
 
@@ -272,24 +380,39 @@ int list_remote(FilerPane *p) {
 // ===== ファイル転送・コピー・削除 ===============================
 // どれも 0 で成功、-1 で失敗。remote / sr / dr はそのパスがリモート側か
 
+// 転送用のバッファ（転送はメインスレッドだけなので static で 1 つ）。
+// libssh2 の SFTP は渡すバッファが大きいほど多くの要求を返事を待たずに先に送る
+// （読みはバッファの 4 倍・最大 8MB 先まで。書きは渡された分を 32KB ずつまとめて送る）ので、往復待ちが減る
+#define XFER_HALF ((size_t)2 << 20)
+static char g_xfer_buf[2 * XFER_HALF];
+
+// 書きは、まだ送っていない分が半分（2MB）を切るたびに前へ詰めて読み足し、libssh2 に渡すデータを途切れさせない
+// （途切れると送信中の要求が尽きて 1 往復ぶん止まる）。libssh2 は渡したデータを自分の中へ写すので、詰め直してよい
 static int upload_file(const char *lpath, const char *rpath) {
     FILE *f = fopen(lpath, "rb");
-    if (!f) return -1;
+    if (!f) { fail_local(lpath); return -1; }
     LIBSSH2_SFTP_HANDLE *rh = r_open(rpath, LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC,
                                      LIBSSH2_SFTP_S_IRUSR | LIBSSH2_SFTP_S_IWUSR |
                                      LIBSSH2_SFTP_S_IRGRP | LIBSSH2_SFTP_S_IROTH);
-    if (!rh) { fclose(f); return -1; }
-    char buf[32768]; size_t nr; int ok = 0;
-    while (ok == 0 && (nr = fread(buf, 1, sizeof(buf), f)) > 0) {
-        for (size_t sent = 0; sent < nr; ) {
-            ssize_t rc;
-            SSH_RETRY(rc, libssh2_sftp_write(rh, buf + sent, nr - sent));
-            if (rc < 0) { ok = -1; break; }
-            sent += (size_t)rc;
-            progress_add_bytes((LONGLONG)rc);
+    if (!rh) { fail_remote(rpath); fclose(f); return -1; }
+    char *buf = g_xfer_buf;
+    size_t len = 0, sent = 0;
+    int ok = 0, eof = 0;
+    while (1) {
+        if (!eof && len - sent < XFER_HALF) {
+            memmove(buf, buf + sent, len - sent);
+            len -= sent; sent = 0;
+            len += fread(buf + len, 1, sizeof(g_xfer_buf) - len, f);
+            if (ferror(f)) { fail_local(lpath); ok = -1; break; }
+            if (feof(f)) eof = 1;
         }
+        if (sent == len) break;   // 全部送った
+        ssize_t rc;
+        SSH_RETRY(rc, libssh2_sftp_write(rh, buf + sent, len - sent));
+        if (rc < 0) { fail_remote(rpath); ok = -1; break; }
+        sent += (size_t)rc;
+        progress_add_bytes((LONGLONG)rc);
     }
-    if (ferror(f)) ok = -1;
     r_close(rh);
     fclose(f);
     return ok;
@@ -298,32 +421,39 @@ static int upload_file(const char *lpath, const char *rpath) {
 // 失敗したら書きかけのローカルファイルは消す
 static int download_file(const char *rpath, const char *lpath) {
     LIBSSH2_SFTP_HANDLE *rh = r_open(rpath, LIBSSH2_FXF_READ, 0);
-    if (!rh) return -1;
+    if (!rh) { fail_remote(rpath); return -1; }
     FILE *f = fopen(lpath, "wb");
-    if (!f) { r_close(rh); return -1; }
+    if (!f) { fail_local(lpath); r_close(rh); return -1; }
 
-    char buf[32768]; int ok = 0;
+    char *buf = g_xfer_buf; int ok = 0;
     while (1) {
         ssize_t rc;
-        SSH_RETRY(rc, libssh2_sftp_read(rh, buf, sizeof(buf)));
+        SSH_RETRY(rc, libssh2_sftp_read(rh, buf, sizeof(g_xfer_buf)));
         if (rc == 0) break;
-        if (rc < 0 || fwrite(buf, 1, (size_t)rc, f) != (size_t)rc) { ok = -1; break; }
+        if (rc < 0) { fail_remote(rpath); ok = -1; break; }
+        if (fwrite(buf, 1, (size_t)rc, f) != (size_t)rc) { fail_local(lpath); ok = -1; break; }
         progress_add_bytes((LONGLONG)rc);
     }
     r_close(rh);
-    if (fclose(f) != 0) ok = -1;
+    if (fclose(f) != 0 && ok == 0) { fail_local(lpath); ok = -1; }
     if (ok < 0) DeleteFileA(lpath);
     return ok;
 }
 
 int fs_mkdir(int remote, const char *path) {
-    if (remote) return r_mkdir(path) == 0 ? 0 : -1;
-    return CreateDirectoryA(path, NULL) ? 0 : -1;
+    if (remote) { if (r_mkdir(path) == 0) return 0; fail_remote(path); return -1; }
+    if (CreateDirectoryA(path, NULL)) return 0;
+    fail_local(path);
+    return -1;
 }
 
 // ファイル 1 つのコピー（4 方向）。リモート → リモートは SFTP にコピー命令がないので一時ファイル経由
 static int copy_file(int sr, const char *src, int dr, const char *dst) {
-    if (!sr && !dr) return CopyFileA(src, dst, FALSE) ? 0 : -1;
+    if (!sr && !dr) {
+        if (CopyFileA(src, dst, FALSE)) return 0;
+        fail_local(src);
+        return -1;
+    }
     if (!sr) return upload_file(src, dst);
     if (!dr) return download_file(src, dst);
     static unsigned seq = 0;
@@ -338,9 +468,9 @@ static int copy_file(int sr, const char *src, int dr, const char *dst) {
 
 // フォルダを中身ごとコピー（4 方向）。コピー先のフォルダがすでにあれば（上書き時）その中へ
 static int copy_tree(int sr, const char *src, int dr, const char *dst) {
-    fs_mkdir(dr, dst);
+    if (!fs_stat(dr, dst, NULL) && fs_mkdir(dr, dst) < 0) return -1;
     DirIter d;
-    if (dir_open(&d, sr, src) < 0) return -1;
+    if (dir_open(&d, sr, src) < 0) { if (sr) fail_remote(src); else fail_local(src); return -1; }
     int ok = 0;
     while (dir_next(&d)) {
         char sc[PATHBUF], dc[PATHBUF];
@@ -357,7 +487,20 @@ static int local_unlink(const char *path) {
     DWORD a = GetFileAttributesA(path);
     if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
         SetFileAttributesA(path, a & ~FILE_ATTRIBUTE_READONLY);
-    return DeleteFileA(path) ? 0 : -1;
+    if (DeleteFileA(path)) return 0;
+    fail_local(path);
+    return -1;
+}
+static int remote_unlink(const char *path) {
+    if (r_unlink(path) == 0) return 0;
+    fail_remote(path);
+    return -1;
+}
+static int remove_dir(int remote, const char *path) {
+    if (remote) { if (r_rmdir(path) == 0) return 0; fail_remote(path); return -1; }
+    if (RemoveDirectoryA(path)) return 0;
+    fail_local(path);
+    return -1;
 }
 
 // フォルダを中身ごと消す。ローカルのジャンクション・シンボリックリンクは辿らずリンク自体だけを消す
@@ -366,7 +509,7 @@ static int delete_tree(int remote, const char *path) {
     if (!remote) {
         DWORD a = GetFileAttributesA(path);
         if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT))
-            return RemoveDirectoryA(path) ? 0 : -1;
+            return remove_dir(0, path);
     }
     DirIter d;
     if (dir_open(&d, remote, path) == 0) {
@@ -374,13 +517,12 @@ static int delete_tree(int remote, const char *path) {
             char child[PATHBUF];
             path_join(remote, path, d.name, child, sizeof(child));
             if (d.is_dir)    delete_tree(remote, child);
-            else if (remote) r_unlink(child);
+            else if (remote) remote_unlink(child);
             else             local_unlink(child);
         }
         dir_close(&d);
     }
-    if (remote) return r_rmdir(path) == 0 ? 0 : -1;
-    return RemoveDirectoryA(path) ? 0 : -1;
+    return remove_dir(remote, path);
 }
 
 // ===== LS_COLORS からフォルダ色を取得 ========================
@@ -394,7 +536,7 @@ void channel_close_free(LIBSSH2_CHANNEL *ch) {
 
 void detect_dir_color(void) {
     LIBSSH2_CHANNEL *ch;
-    while (!(ch = libssh2_channel_open_session(g_ses)) && ssh_again()) Sleep(10);
+    while (!(ch = libssh2_channel_open_session(g_ses)) && ssh_again()) ssh_wait();
     if (!ch) return;
     char buf[4096] = {0};
     int rc, total = 0;
@@ -434,8 +576,8 @@ int fs_stat(int remote, const char *path, int *is_dir) {
 // 削除（フォルダは中身ごと）。リンク（ジャンクション・シンボリックリンク）はリンク自体だけを消す
 int fs_delete(int remote, const char *path, int is_dir, int is_link) {
     if (is_dir && !is_link) return delete_tree(remote, path);
-    if (remote) return r_unlink(path) == 0 ? 0 : -1;
-    if (is_dir) return RemoveDirectoryA(path) ? 0 : -1;   // フォルダへのリンク
+    if (remote) return remote_unlink(path);
+    if (is_dir) return remove_dir(0, path);   // フォルダへのリンク
     return local_unlink(path);
 }
 
@@ -445,8 +587,10 @@ int fs_copy(int sr, const char *src, int dr, const char *dst, int is_dir) {
 }
 
 int fs_rename(int remote, const char *src, const char *dst) {
-    if (remote) return r_rename(src, dst) == 0 ? 0 : -1;
-    return MoveFileExA(src, dst, MOVEFILE_COPY_ALLOWED) ? 0 : -1;
+    if (remote) { if (r_rename(src, dst) == 0) return 0; fail_remote(src); return -1; }
+    if (MoveFileExA(src, dst, MOVEFILE_COPY_ALLOWED)) return 0;
+    fail_local(src);
+    return -1;
 }
 
 // 空のファイルを作る（あれば失敗）
