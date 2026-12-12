@@ -133,6 +133,42 @@ static void dlg_add_items(DlgLines *d, const char *verb, FilerEntry *const *item
     if (shown < n) dlg_add(d, "  ... and %d more", n - shown);
 }
 
+// ---- 結果のダイアログ ----------------------------------------
+// 失敗した項目（名前と理由）。対象の FilerEntry は再読み込みやクリップボードの詰め直しで変わるので写しを持つ
+typedef struct { char name[300]; char why[300]; } FailItem;
+static FailItem g_fails[FILER_MAX];
+static int      g_nfail;
+
+static void fail_add(const FilerEntry *e, const char *why) {
+    if (g_nfail >= FILER_MAX) return;
+    FailItem *f = &g_fails[g_nfail++];
+    snprintf(f->name, sizeof(f->name), "%.290s%s", e->name, e->is_dir ? "/" : "");
+    safe_copy(f->why, sizeof(f->why), why && why[0] ? why : "Failed");
+}
+
+// 本文 d に失敗の一覧（1 件 2 行: 名前・理由。画面に収まるぶんだけ）を足し、[O]K だけのダイアログを出す。
+// 失敗がなければ ok_title の緑枠、あれば赤枠（全部失敗なら Failed）
+static void result_dialog(DlgLines *d, int done, const char *ok_title) {
+    if (g_nfail) {
+        dlg_add(d, "");
+        dlg_add(d, "!! %d failed:", g_nfail);
+        int room = g_fu.rows - 5 - d->n - 1;
+        if (room > DLG_MAX_LINES - d->n - 1) room = DLG_MAX_LINES - d->n - 1;
+        int shown = 0;
+        while (shown < g_nfail && (shown + 1) * 2 <= room) {
+            dlg_add(d, "  %s", g_fails[shown].name);
+            dlg_add(d, "    %s", g_fails[shown].why);
+            shown++;
+        }
+        if (shown < g_nfail) dlg_add(d, "  ... and %d more", g_nfail - shown);
+    }
+    static const char *const okb[] = { "[O]K" };
+    static const int okk[] = { 'o' };
+    const char *title = g_nfail ? (done ? "Finished with errors" : "Failed") : ok_title;
+    filer_draw();
+    choose_dialog(g_fu.cols, g_fu.rows, g_nfail ? C_ERR : C_OK, title, d->ptr, d->n, okb, okk, 1, 'o', 'o');
+}
+
 // ---- 入力欄（コマンド行） ------------------------------------
 // ESC で 0（キャンセル）、Enter で 1（確定）。全角もそのまま入力できる
 static int filer_input(const char *prompt, char *buf, size_t sz, const char *def) {
@@ -339,10 +375,9 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
     filer_draw();  // ダイアログを消す
 
     int done = 0, failed = nbad, skipped = 0, started = 0;
-    static char why[FILER_MAX][160];   // 失敗の理由（結果のダイアログ用）
+    g_nfail = 0;
     for (int i = 0; i < n; i++) {
-        why[i][0] = '\0';
-        if (bad[i]) { safe_copy(why[i], sizeof(why[i]), "Cannot copy a folder into itself"); continue; }
+        if (bad[i]) { fail_add(items[i], "Cannot copy a folder into itself"); continue; }
         if (exists[i] && mode == 's') { skipped++; continue; }
         FilerEntry *e = items[i];
         char src[1600], dst[1600], lbl[320];
@@ -372,7 +407,7 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
             if (rc == 0 && cut) rc = fs_delete(sr, src, e->is_dir, e->is_link);
         }
         if (rc == 0) { done++; okd[i] = 1; }
-        else { failed++; safe_copy(why[i], sizeof(why[i]), g_fs_err[0] ? g_fs_err : "Failed"); }
+        else { failed++; fail_add(e, g_fs_err); }
     }
     LONGLONG total = g_prog.total;
     ULONGLONG ms = started ? GetTickCount64() - g_prog.t0 : 0;
@@ -396,7 +431,6 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
     else        fmsg(0, "%s %d item%s%s", cut ? "Moved" : "Copied", done, done == 1 ? "" : "s", sk);
 
     // 結果のダイアログ（件数・量・時間・速度、失敗があればその項目と理由）
-    filer_draw();
     dl.n = 0;
     char ts[32], amt[96] = "";
     fmt_size((uint64_t)total, ts, sizeof(ts));
@@ -410,27 +444,7 @@ static int transfer_items(FilerClip *clip, FilerPane *p) {
     dlg_add(&dl, "");
     dlg_add(&dl, "From: [%s] %.1000s", sr ? "Remote" : "Local", clip->dir);
     dlg_add(&dl, "To:   [%s] %.1000s", dr ? "Remote" : "Local", p->path);
-    if (failed) {
-        dlg_add(&dl, "");
-        dlg_add(&dl, "!! %d failed:", failed);
-        // 1 件 2 行（名前・理由）。画面とダイアログの行数に収まるぶんだけ
-        int room = g_fu.rows - 5 - dl.n - 1;
-        if (room > DLG_MAX_LINES - dl.n - 1) room = DLG_MAX_LINES - dl.n - 1;
-        int shown = 0, left = failed;
-        for (int i = 0; i < n && left > 0; i++) {
-            if (!why[i][0]) continue;
-            if ((shown + 1) * 2 > room) break;
-            dlg_add(&dl, "  %.400s%s", items[i]->name, items[i]->is_dir ? "/" : "");
-            dlg_add(&dl, "    %s", why[i]);
-            shown++; left--;
-        }
-        if (left > 0) dlg_add(&dl, "  ... and %d more", left);
-    }
-    static const char *const okb[] = { "[O]K" };
-    static const int okk[] = { 'o' };
-    const char *title = failed ? (done ? "Finished with errors" : "Failed")
-                               : (cut ? "Move complete" : "Copy complete");
-    choose_dialog(g_fu.cols, g_fu.rows, failed ? C_ERR : C_OK, title, dl.ptr, dl.n, okb, okk, 1, 'o', 'o');
+    result_dialog(&dl, done, cut ? "Move complete" : "Copy complete");
     return 1;
 }
 
@@ -465,6 +479,8 @@ static void delete_selected(void) {
     if (!confirm_dialog(g_fu.cols, g_fu.rows, C_ERR, "Delete?", dl.ptr, dl.n)) { fmsg(0, "Canceled"); return; }
     filer_draw();
     int done = 0, failed = 0;
+    g_nfail = 0;
+    ULONGLONG t0 = GetTickCount64();
     for (int i = 0; i < n; i++) {
         FilerEntry *e = tg[i];
         char path[1600], lbl[320];
@@ -472,14 +488,24 @@ static void delete_selected(void) {
         if (n > 1) snprintf(lbl, sizeof(lbl), "Delete [%d/%d] %.200s", i + 1, n, e->name);
         else       snprintf(lbl, sizeof(lbl), "Delete: %.200s", e->name);
         if (i == 0) progress_start(g_fu.rows, lbl); else progress_set_label(lbl);
-        if (fs_delete(p->is_remote, path, e->is_dir, e->is_link) == 0) done++; else failed++;
+        fs_err_clear();
+        if (fs_delete(p->is_remote, path, e->is_dir, e->is_link) == 0) done++;
+        else { failed++; fail_add(e, g_fs_err); }
     }
     progress_stop();
+    ULONGLONG ms = GetTickCount64() - t0;
     pane_reload(p);
     FilerPane *o = &g_panes[1 - g_fu.active];
     if (o->is_remote == p->is_remote) pane_reload(o);
     if (failed) fmsg(1, "Delete: %d done, %d failed", done, failed);
     else        fmsg(0, "Deleted %d item%s", done, done == 1 ? "" : "s");
+
+    // 結果のダイアログ（件数・時間、失敗があればその項目と理由）
+    dl.n = 0;
+    dlg_add(&dl, "Deleted %d of %d item%s  (%.1fs)", done, n, n == 1 ? "" : "s", ms / 1000.0);
+    dlg_add(&dl, "");
+    dlg_add(&dl, "From: [%s] %.1000s", p->is_remote ? "Remote" : "Local", p->path);
+    result_dialog(&dl, done, "Delete complete");
 }
 
 static int bad_name(const char *name) {
